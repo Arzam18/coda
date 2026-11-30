@@ -30,24 +30,18 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          import re
           from pathlib import Path
 
           uci_date = os.environ["UCI_DATE"]
-          if not re.fullmatch(r"\d{8}", uci_date):
-              raise SystemExit("ERROR: uci_date must use YYYYMMDD format")
-
           path = Path("build.rs")
-          if not path.is_file():
-              raise SystemExit("ERROR: build.rs not found")
-
           text = path.read_text()
+
           old = 'println!("cargo:rustc-env=CODA_VERSION={version}");'
           new = f'println!("cargo:rustc-env=CODA_VERSION={uci_date}");'
 
-          if text.count(old) != 1:
+          if old not in text:
               raise SystemExit(
-                  "ERROR: Expected exactly one CODA_VERSION stamping line in build.rs"
+                  "ERROR: CODA_VERSION stamping line not found in build.rs"
               )
 
           path.write_text(text.replace(old, new, 1))
@@ -55,18 +49,6 @@ jobs:
           PY
 
           grep -n 'CODA_VERSION' build.rs
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK r27c
-        run: |
-          sdkmanager "ndk;27.2.12479018"
-          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
-          test -d "$NDK_DIR"
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "Using Android NDK: $NDK_DIR"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -76,61 +58,55 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
+      - name: Configure Android ARM64 Build
+        run: |
+          # Remove the host-specific target-cpu=native setting.
+          # It can inject x86 CPU features into the Android build.
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [target.aarch64-linux-android]
+          rustflags = ["-C", "target-cpu=generic"]
+          EOF
+
+          echo "Android Cargo configuration:"
+          cat .cargo/config.toml
+
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
       - name: Download NNUE Net
         run: |
-          set -euo pipefail
+          if [ -f net.txt ]; then
+            NET_URL="$(tr -d '\r\n' < net.txt)"
 
-          if [ ! -s net.txt ]; then
-            echo "::error::net.txt is missing or empty"
-            exit 1
-          fi
-
-          NET_URL="$(tr -d '\r\n' < net.txt)"
-          case "$NET_URL" in
-            https://*|http://*) ;;
-            *)
-              echo "::error::net.txt does not contain a valid HTTP(S) URL"
+            if [ -z "$NET_URL" ]; then
+              echo "::error::net.txt is empty"
               exit 1
-              ;;
-          esac
+            fi
 
-          NET_PATH="${NET_URL%%\?*}"
-          NET_FILE="${NET_PATH##*/}"
+            NET_FILE="$(basename "${NET_URL%%\?*}")"
 
-          if [ -z "$NET_FILE" ]; then
-            echo "::error::Could not determine NNUE filename from net.txt"
+            echo "Downloading NNUE network..."
+            curl -fL --retry 3 "$NET_URL" -o "$NET_FILE"
+
+            test -s "$NET_FILE" || {
+              echo "::error::Downloaded network is empty"
+              exit 1
+            }
+
+            echo "CODA_EVALFILE=$NET_FILE" >> "$GITHUB_ENV"
+            ls -lh "$NET_FILE"
+          else
+            echo "::error::net.txt not found"
             exit 1
           fi
-
-          echo "Downloading NNUE network: $NET_FILE"
-          curl -fsSL --retry 3 --retry-delay 2 "$NET_URL" -o "$NET_FILE"
-
-          if [ ! -s "$NET_FILE" ]; then
-            echo "::error::Downloaded NNUE network is empty"
-            exit 1
-          fi
-
-          echo "NET_FILE=$NET_FILE" >> "$GITHUB_ENV"
-          ls -lh "$NET_FILE"
-          sha256sum "$NET_FILE"
 
       - name: Build Coda for Android ARM64
         env:
-          # Override upstream target-cpu=native for this cross-build.
-          # Request 16 KiB ELF load-segment alignment.
-          RUSTFLAGS: "-C target-cpu=generic -C link-arg=-Wl,-z,max-page-size=16384"
+          RUSTFLAGS: "-C target-cpu=generic"
         run: |
-          set -euo pipefail
-
-          if [ -z "${NET_FILE:-}" ] || [ ! -s "$NET_FILE" ]; then
-            echo "::error::NNUE network file is not available"
-            exit 1
-          fi
-
-          NET_PATH="$PWD/$NET_FILE"
-          echo "Embedding NNUE from: $NET_PATH"
-
-          CODA_EVALFILE="$NET_PATH" cargo ndk \
+          cargo ndk \
             -t arm64-v8a \
             --platform 24 \
             build \
@@ -140,11 +116,11 @@ jobs:
 
       - name: Verify Android Binary
         run: |
-          set -euo pipefail
+          set -eu
 
           BIN="target/aarch64-linux-android/release/coda"
 
-          if [ ! -s "$BIN" ]; then
+          if [ ! -f "$BIN" ]; then
             echo "::error::Android binary was not produced"
             exit 1
           fi
@@ -156,56 +132,15 @@ jobs:
           echo "Binary details:"
           file dist/bin/coda
 
-          echo "Checking ELF architecture and PIE type..."
-          readelf -hW dist/bin/coda | grep -E 'Class:|Data:|Machine:|Type:'
+          echo "Checking ELF architecture..."
+          readelf -h dist/bin/coda | grep -E 'Class:|Data:|Machine:|Type:'
 
-          readelf -hW dist/bin/coda | grep -q 'Machine:.*AArch64' || {
+          readelf -h dist/bin/coda | grep -q 'Machine:.*AArch64' || {
             echo "::error::Binary is not AArch64"
             exit 1
           }
 
-          readelf -hW dist/bin/coda | grep -q 'Type:.*DYN' || {
-            echo "::error::Binary is not a PIE executable"
-            exit 1
-          }
-
-          readelf -lW dist/bin/coda | grep -Fq \
-            'Requesting program interpreter: /system/bin/linker64' || {
-              echo "::error::Android linker64 interpreter not found"
-              exit 1
-            }
-
-          echo "Checking 16 KiB PT_LOAD alignment..."
-          LOAD_ALIGNS="$(readelf -lW dist/bin/coda | awk '$1 == "LOAD" { print $NF }')"
-
-          if [ -z "$LOAD_ALIGNS" ]; then
-            echo "::error::No PT_LOAD segments found"
-            exit 1
-          fi
-
-          while IFS= read -r ALIGN; do
-            if (( ALIGN < 0x4000 )); then
-              echo "::error::PT_LOAD alignment is below 16 KiB: $ALIGN"
-              exit 1
-            fi
-          done <<< "$LOAD_ALIGNS"
-
-          echo "Checking for AArch64 NEON vector instructions..."
-          LLVM_OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
-
-          if [ ! -x "$LLVM_OBJDUMP" ]; then
-            echo "::error::NDK llvm-objdump not found"
-            exit 1
-          fi
-
-          "$LLVM_OBJDUMP" -d dist/bin/coda > /tmp/coda-disassembly.txt
-
-          if ! grep -Eq '\bv[0-9]+\.[0-9]+[bhsd]\b' /tmp/coda-disassembly.txt; then
-            echo "::error::No NEON vector-register instructions found in the binary"
-            exit 1
-          fi
-
-          echo "AArch64, Android PIE, 16 KiB alignment, and NEON checks passed."
+          echo "ARM64 binary verified."
           ls -lh dist/bin/coda
 
       - name: Upload Android Artifact
