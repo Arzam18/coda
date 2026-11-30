@@ -1,0 +1,239 @@
+name: Build Android ARM64 (DotProd, no I8MM dispatch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      uci_date:
+        description: "Coda UCI version/date (example: 20261127)"
+        required: true
+        default: "20261127"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-dotprod:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set Coda UCI Version
+        env:
+          UCI_DATE: ${{ inputs.uci_date }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          uci_date = os.environ["UCI_DATE"]
+          path = Path("build.rs")
+          source = path.read_text()
+
+          old = 'println!("cargo:rustc-env=CODA_VERSION={version}");'
+          new = f'println!("cargo:rustc-env=CODA_VERSION={uci_date}");'
+          if source.count(old) != 1:
+              raise SystemExit("ERROR: CODA_VERSION stamping line was not found exactly once in build.rs")
+
+          path.write_text(source.replace(old, new, 1))
+          print(f"Coda UCI version set to {uci_date}")
+          PY
+
+          grep -n 'CODA_VERSION' build.rs
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Configure Android ARM64 DotProd (exclude I8MM baseline)
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [target.aarch64-linux-android]
+          rustflags = [
+            "-C", "target-cpu=generic",
+            "-C", "target-feature=+dotprod,-i8mm",
+          ]
+          EOF
+
+          echo "Android Cargo configuration:"
+          cat .cargo/config.toml
+
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+          rustc --print cfg --target aarch64-linux-android \
+            -C target-cpu=generic \
+            -C target-feature=+dotprod,-i8mm > /tmp/coda-target-cfg.txt
+
+          grep -q 'target_feature="dotprod"' /tmp/coda-target-cfg.txt || {
+            echo "::error::Rust target configuration does not enable DotProd"
+            exit 1
+          }
+          if grep -q 'target_feature="i8mm"' /tmp/coda-target-cfg.txt; then
+            echo "::error::I8MM must not be part of the Android target baseline"
+            exit 1
+          fi
+          echo "Verified: DotProd enabled; I8MM excluded from the target baseline."
+
+      - name: Configure DotProd-only NNUE path in the CI checkout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/nnue.rs")
+          source = path.read_text()
+
+          patches = [
+              (
+                  "\n".join([
+                      "            // i8mm (USDOT, no fixup) > dotprod (SDOT + fixup) > vmlal.",
+                      "            if has_i8mm {",
+                      "                return L1Kernel::NeonI8mmX4;",
+                      "            }",
+                      "            if has_dotprod {",
+                      "                return L1Kernel::NeonDotprodX4;",
+                      "            }",
+                      "            return L1Kernel::NeonX4;",
+                  ]) + "\n",
+                  "\n".join([
+                      "            // Android DotProd artifact: use SDOT when available; never dispatch to I8MM.",
+                      "            if has_dotprod {",
+                      "                return L1Kernel::NeonDotprodX4;",
+                      "            }",
+                      "            return L1Kernel::NeonX4;",
+                  ]) + "\n",
+              ),
+              (
+                  "\n".join([
+                      "    /// NEON i8mm (USDOT) row-major 4-neuron dots (u8×i8 fused, no fixup).",
+                      "    NeonI8mmX4,",
+                  ]) + "\n",
+                  "",
+              ),
+              (
+                  "\n".join([
+                      "            #[cfg(target_arch = \"aarch64\")]",
+                      "            L1Kernel::NeonI8mmX4 => { neon_x4_arm!(neon_l1_int8_dot_x4_i8mm); }",
+                  ]) + "\n",
+                  "",
+              ),
+          ]
+
+          for index, (old, new) in enumerate(patches, start=1):
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"ERROR: expected source patch {index} exactly once in src/nnue.rs, found {count}; "
+                      "upstream code may have changed, so refusing to make an unsafe patch"
+                  )
+              source = source.replace(old, new, 1)
+
+          if "L1Kernel::NeonI8mmX4" in source:
+              raise SystemExit("ERROR: I8MM selector reference remains after patch")
+
+          path.write_text(source)
+          print("Patched only the CI checkout: Android uses SDOT DotProd (or baseline NEON fallback), with I8MM dispatch removed.")
+          PY
+
+      - name: Download NNUE Net
+        run: |
+          if [ ! -f net.txt ]; then
+            echo "::error::net.txt not found"
+            exit 1
+          fi
+
+          NET_URL="$(tr -d '\r\n' < net.txt)"
+          if [ -z "$NET_URL" ]; then
+            echo "::error::net.txt is empty"
+            exit 1
+          fi
+
+          NET_FILE="$(basename "${NET_URL%%\?*}")"
+          echo "Downloading production NNUE network: $NET_FILE"
+          curl -fL --retry 3 --retry-delay 2 "$NET_URL" -o "$NET_FILE"
+          test -s "$NET_FILE" || {
+            echo "::error::Downloaded NNUE network is empty"
+            exit 1
+          }
+
+          echo "CODA_EVALFILE=$PWD/$NET_FILE" >> "$GITHUB_ENV"
+          ls -lh "$NET_FILE"
+
+      - name: Build Coda for Android ARM64 DotProd
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            --platform 24 \
+            build \
+            --release \
+            --features embedded-net \
+            --bin coda
+
+      - name: Verify Android DotProd Binary
+        run: |
+          set -eu
+
+          BIN="target/aarch64-linux-android/release/coda"
+          if [ ! -f "$BIN" ]; then
+            echo "::error::Android binary was not produced"
+            exit 1
+          fi
+
+          mkdir -p dist/bin
+          cp "$BIN" dist/bin/coda
+          chmod +x dist/bin/coda
+
+          echo "Binary details:"
+          file dist/bin/coda
+
+          echo "Checking ELF architecture..."
+          readelf -h dist/bin/coda | grep -E 'Class:|Data:|Machine:|Type:'
+          readelf -h dist/bin/coda | grep -q 'Machine:.*AArch64' || {
+            echo "::error::Binary is not AArch64"
+            exit 1
+          }
+
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_ROOT" ]; then
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            NDK_ROOT="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          OBJDUMP="${NDK_ROOT:+$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump}"
+          if [ -x "$OBJDUMP" ]; then
+            "$OBJDUMP" -d dist/bin/coda > /tmp/coda-android-disassembly.txt
+            grep -Eiq '(^|[[:space:]])sdot[[:space:]]' /tmp/coda-android-disassembly.txt || {
+              echo "::error::No SDOT instruction found in the Android binary"
+              exit 1
+            }
+            echo "Verified: SDOT instruction is present in the Android binary."
+            if grep -Eiq '(^|[[:space:]])usdot[[:space:]]' /tmp/coda-android-disassembly.txt; then
+              echo "::error::USDOT (I8MM) instruction unexpectedly remains in the DotProd-only binary"
+              exit 1
+            fi
+            echo "Verified: SDOT present and USDOT absent from the Android binary."
+          else
+            echo "::error::NDK llvm-objdump not found; cannot verify SDOT-only instructions"
+            exit 1
+          fi
+
+          sha256sum dist/bin/coda
+          ls -lh dist/bin/coda
+
+      - name: Upload Android DotProd Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coda-android-arm64-dotprod
+          path: dist/bin/coda
+          if-no-files-found: error
+          retention-days: 14
