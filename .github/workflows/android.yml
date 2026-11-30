@@ -77,6 +77,8 @@ jobs:
 
       - name: Download NNUE Net
         run: |
+          set -euo pipefail
+
           if [ -f net.txt ]; then
             NET_URL="$(tr -d '\r\n' < net.txt)"
 
@@ -87,7 +89,12 @@ jobs:
 
             NET_FILE="$(basename "${NET_URL%%\?*}")"
 
-            echo "Downloading NNUE network..."
+            if [ -z "$NET_FILE" ]; then
+              echo "::error::Could not determine NNUE filename"
+              exit 1
+            fi
+
+            echo "Downloading NNUE network: $NET_FILE"
             curl -fL --retry 3 "$NET_URL" -o "$NET_FILE"
 
             test -s "$NET_FILE" || {
@@ -95,7 +102,12 @@ jobs:
               exit 1
             }
 
-            echo "CODA_EVALFILE=$NET_FILE" >> "$GITHUB_ENV"
+            # IMPORTANT: include_bytes! resolves relative paths from src/search.rs.
+            # Use an absolute path to the downloaded network.
+            NET_PATH="$PWD/$NET_FILE"
+            echo "CODA_EVALFILE=$NET_PATH" >> "$GITHUB_ENV"
+
+            echo "NNUE path: $NET_PATH"
             ls -lh "$NET_FILE"
           else
             echo "::error::net.txt not found"
@@ -106,6 +118,15 @@ jobs:
         env:
           RUSTFLAGS: "-C target-cpu=generic"
         run: |
+          set -euo pipefail
+
+          if [ -z "${CODA_EVALFILE:-}" ] || [ ! -s "$CODA_EVALFILE" ]; then
+            echo "::error::NNUE network is missing or CODA_EVALFILE is invalid"
+            exit 1
+          fi
+
+          echo "Embedding NNUE: $CODA_EVALFILE"
+
           cargo ndk \
             -t arm64-v8a \
             --platform 24 \
