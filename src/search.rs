@@ -1168,6 +1168,10 @@ const CORR_HIST_SIZE: usize = 16384;
 /// on a private copy of main's whose updates were thrown away at the end
 /// of the search.
 ///
+/// Storage is `AtomicI16`: every entry is clamped to ±CORR_HIST_LIMIT (1024),
+/// which fits comfortably in `i16` and halves the shared L2/L3 footprint
+/// (~1.57 MiB vs ~3.14 MiB).
+///
 /// Memory ordering: every entry is an independent counter that is read as a
 /// whole value and written as a whole clamped value; no entry publishes any
 /// other state, so `Relaxed` is the correct ordering on every target,
@@ -1175,14 +1179,14 @@ const CORR_HIST_SIZE: usize = 16384;
 /// gravity step; they can never produce an out-of-range value.
 pub struct CorrTables {
     /// Pawn correction history: [stm][pawn_hash % size]
-    pawn: Box<[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]>,
+    pawn: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
     /// Non-pawn correction history: [stm][color][nonpawn_hash % size]
-    np: Box<[[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]; 2]>,
+    np: Box<[[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]; 2]>,
     /// Paired continuation correction: [prev_piece][prev_to][cur_piece][cur_to],
     /// go_piece 1-12 (slot 0 unused). Read/updated at ply-2 and ply-4 offsets.
-    cont: Box<[[[[std::sync::atomic::AtomicI32; 64]; 13]; 64]; 13]>,
+    cont: Box<[[[[std::sync::atomic::AtomicI16; 64]; 13]; 64]; 13]>,
     /// Transition correction history: [stm][(hash(ply-1) ^ hash(ply)) % size]
-    trans: Box<[[std::sync::atomic::AtomicI32; CORR_HIST_SIZE]; 2]>,
+    trans: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
 }
 
 impl CorrTables {
@@ -1260,7 +1264,8 @@ impl Default for SearchLimits {
 impl SearchLimits {
     pub fn new() -> Self {
         SearchLimits {
-            depth: 100,
+            // No explicit depth: iterate to the engine's own ceiling.
+            depth: ROOT_DEPTH_MAX,
             fixed_depth: false,
             movetime: 0,
             wtime: 0,
@@ -1878,7 +1883,7 @@ impl SearchInfo {
             external_stop: std::sync::Arc::new(AtomicBool::new(false)),
             start_time: Instant::now(),
             time_limit: 0,
-            max_depth: 100,
+            max_depth: ROOT_DEPTH_MAX,
             max_nodes: 0,
             move_overhead: 100,
             tm_prev_best: NO_MOVE,
@@ -2140,6 +2145,15 @@ impl SearchInfo {
                 // `soft + slice` = "elapsed exceeds soft by 2×" in the
                 // post-hit frame regardless of how long the ponder ran.
                 let ph_soft = self.ponderhit_soft.load(Ordering::Relaxed);
+                // A root fail-low that began BEFORE the ponderhit never armed
+                // the suspension: ph_fl_on_root_fail_low returns early outside
+                // a post-hit frame. Main (the only thread that sets
+                // root_fail_low) arms it here on its first post-hit check
+                // instead. Same thread as the resolve-branch clear, so the
+                // two cannot race.
+                if ph_soft > 0 && !self.silent && self.root_fail_low.load(Ordering::Relaxed) {
+                    self.ph_fl_active.store(true, Ordering::Relaxed);
+                }
                 if ph_soft > 0 && !self.ph_fl_active.load(Ordering::Relaxed) {
                     // FL-EXT v3: while the MAIN thread's root fail-low is
                     // unresolved the soft band is suspended (SF: fail-low
@@ -2776,15 +2790,15 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
         let stm = board.side_to_move as usize;
         unsafe {
             let pawn_idx = (board.pawn_hash as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.pawn[stm][pawn_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.pawn[stm][pawn_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             let wnp_idx = (board.non_pawn_key[WHITE as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][WHITE as usize][wnp_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.np[stm][WHITE as usize][wnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             let bnp_idx = (board.non_pawn_key[BLACK as usize] as usize) & (CORR_HIST_SIZE - 1);
-            _mm_prefetch(&info.corr.np[stm][BLACK as usize][bnp_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+            _mm_prefetch(&info.corr.np[stm][BLACK as usize][bnp_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
             if let Some(last) = board.undo_stack.last() {
                 if last.mv != NO_MOVE {
                     let trans_idx = ((board.hash ^ last.hash) as usize) & (CORR_HIST_SIZE - 1);
-                    _mm_prefetch(&info.corr.trans[stm][trans_idx] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(&info.corr.trans[stm][trans_idx] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                 }
             }
             // cont_corr rows: same index derivation as cont_corr_value.
@@ -2797,7 +2811,7 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
                             let pp = info.moved_piece_stack[ply - off] as usize;
                             let pt = info.moved_to_stack[ply - off] as usize;
                             if pp != 0 && pp < crate::movepicker::CONT_PLANES && pt < 64 {
-                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI32 as *const i8, _MM_HINT_T0);
+                                _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                             }
                         }
                     }
@@ -2891,7 +2905,7 @@ fn corrected_eval(info: &SearchInfo, board: &Board, raw_eval: i32, ply: usize) -
 }
 
 /// Update correction history entry with gravity.
-fn update_corr_entry(entry: &std::sync::atomic::AtomicI32, scaled_err: i32, cap_div_10x: i32) {
+fn update_corr_entry(entry: &std::sync::atomic::AtomicI16, scaled_err: i32, cap_div_10x: i32) {
     // Proportional gravity (consensus: every top engine uses this)
     // Self-limiting: values near the limit get pulled back harder
     // cap_div_10x is stored × 10 (fixed-point); cap = LIMIT * 10 / cap_div_10x.
@@ -2899,9 +2913,9 @@ fn update_corr_entry(entry: &std::sync::atomic::AtomicI32, scaled_err: i32, cap_
     let bonus = scaled_err.clamp(-cap, cap);
     // Whole-value read-modify-write; a concurrent writer loses a step, never
     // the clamp (see CorrTables).
-    let old = entry.load(Ordering::Relaxed);
+    let old = entry.load(Ordering::Relaxed) as i32;
     let new = (old + bonus - old * bonus.abs() / CORR_HIST_LIMIT).clamp(-CORR_HIST_LIMIT, CORR_HIST_LIMIT);
-    entry.store(new, Ordering::Relaxed);
+    entry.store(new as i16, Ordering::Relaxed);
 }
 
 /// Update all correction history tables.
@@ -3716,6 +3730,14 @@ fn select_smp_candidate(cands: &[SmpCandidate], allow_helper: bool) -> Option<us
             if score > best_score {
                 best = i;
             }
+        } else if best_score <= -MATE_IN_MAX_PLY {
+            // The current pick is getting mated: any higher score is better,
+            // a longer mate or a line that is not lost at all. The branch
+            // below excludes mated candidates, so without this a mated first
+            // candidate could never be replaced by one that resists longer.
+            if score > best_score {
+                best = i;
+            }
         } else if score >= MATE_IN_MAX_PLY
             || (score > -MATE_IN_MAX_PLY
                 && (vote_of(mv) > vote_of(best_move)
@@ -4010,6 +4032,11 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     let mut prev_best = NO_MOVE;
     info.root_prev_best = NO_MOVE;
     let bmc_slot = thread_id.min(info.thread_bmc.len() - 1);
+    // Reply to `best_move` from the last COMPLETED iteration. A stopped
+    // iteration leaves pv_table[0] holding a partial line, possibly for a
+    // different root move, so the ponder move is taken only from finished
+    // iterations and pv_table[0] is restored to that pair on exit.
+    let mut completed_ponder = NO_MOVE;
     for depth in 1..=effective_max {
         if info.stop.load(Ordering::Relaxed) { break; }
         info.root_depth = depth;
@@ -4056,6 +4083,11 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
         if info.pv_len[0] > 0 {
             best_move = info.pv_table[0][0];
         }
+        completed_ponder = if info.pv_len[0] >= 2 && info.pv_table[0][0] == best_move {
+            info.pv_table[0][1]
+        } else {
+            NO_MOVE
+        };
         // Publish a best-move change (vs the previous completed iteration) into
         // this helper's cross-thread bmc slot.
         if prev_best != NO_MOVE && best_move != prev_best {
@@ -4069,6 +4101,12 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
             && score.abs() >= tp(&SE_ROOT_DECIDED_CP);
         info.completed_depth = depth;
     }
+
+    // Hand back the completed iteration's pair, not a stopped iteration's
+    // partial PV (helper_run reads pv_table[0][1] as the ponder move).
+    info.pv_table[0][0] = best_move;
+    info.pv_table[0][1] = completed_ponder;
+    info.pv_len[0] = if completed_ponder != NO_MOVE { 2 } else if best_move != NO_MOVE { 1 } else { 0 };
 
     best_move
 }
@@ -4101,14 +4139,15 @@ fn pv_target_plies(score: i32, depth: i32) -> usize {
 }
 
 /// Build the UCI PV string from `info.pv_table[0]`, extended via the TT when the
-/// stored line is shorter than `target_depth`. Mirrors the per-iteration PV
+/// stored line is shorter than `target_depth` (`score` is the line's own
+/// score: it sets the target for mate lines). Mirrors the per-iteration PV
 /// extraction in the ID loop EXACTLY (same legality guard — printing an illegal
 /// PV move is a critical bug, see the ID-loop comment). Stops at the first move
 /// not legal in the walked position and at threefold repetition. Used for the
 /// final search-end info line so the LAST line a GUI sees carries a full,
 /// bestmove-consistent PV (some broadcast parsers, e.g. CCRL, show the PV from
 /// the latest info line, so a PV-less final line displayed as a short/empty PV).
-fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> String {
+fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32, score: i32) -> String {
     let mut pv_str = String::new();
     let mut seen_hashes: Vec<u64> = board.undo_stack.iter().map(|u| u.hash).collect();
     seen_hashes.push(board.hash);
@@ -4137,11 +4176,13 @@ fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> Strin
     }
 
     {
-        let target = pv_target_plies(info.last_score, target_depth);
+        let target = pv_target_plies(score, target_depth);
         while pv_moves < target {
-            if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+            // The current position's hash is already in `seen_hashes` (the
+            // table walk above pushed it, or it is the root). Pushing it again
+            // here, as this loop used to, counted the junction twice and cut the
+            // PV at its first return there as if it were a threefold.
             if pv_board.halfmove >= 100 { break; }
-            seen_hashes.push(pv_board.hash);
 
             let pv_tt = info.tt.probe(pv_board.hash);
             if !pv_tt.hit || pv_tt.best_move == NO_MOVE { break; }
@@ -4159,6 +4200,8 @@ fn build_pv_string(info: &SearchInfo, board: &Board, target_depth: i32) -> Strin
             pv_str.push_str(&pv_board.uci_move(found));
             pv_board.make_move(found);
             pv_moves += 1;
+            if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+            seen_hashes.push(pv_board.hash);
         }
     }
 
@@ -4173,7 +4216,7 @@ fn emit_final_info(info: &SearchInfo, board: &Board, nodes: u64) {
     let elapsed = info.start_time.elapsed().as_millis() as u64;
     let nps = if elapsed > 0 { nodes * 1000 / elapsed } else { 0 };
     let score_str = crate::tt::format_uci_score(info.last_score, crate::tt::wdl_material(board));
-    let pv_str = build_pv_string(info, board, info.completed_depth);
+    let pv_str = build_pv_string(info, board, info.completed_depth, info.last_score);
     if pv_str.is_empty() {
         println!(
             "info depth {} seldepth {} {} nodes {} nps {} time {} hashfull {} tbhits {}",
@@ -4915,9 +4958,11 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
             {
                 let target = pv_target_plies(prev_score, depth);
                 while pv_moves < target {
-                    if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+                    // The current position's hash is already in `seen_hashes` (the
+                    // table walk above pushed it, or it is the root). Pushing it again
+                    // here, as this loop used to, counted the junction twice and cut the
+                    // PV at its first return there as if it were a threefold.
                     if pv_board.halfmove >= 100 { break; }
-                    seen_hashes.push(pv_board.hash);
 
                     let pv_tt = info.tt.probe(pv_board.hash);
                     if !pv_tt.hit || pv_tt.best_move == NO_MOVE { break; }
@@ -4935,6 +4980,8 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
                     pv_str.push_str(&pv_board.uci_move(found));
                     pv_board.make_move(found);
                     pv_moves += 1;
+                    if seen_hashes.iter().filter(|&&h| h == pv_board.hash).count() >= 2 { break; }
+                    seen_hashes.push(pv_board.hash);
                 }
             }
         }
@@ -5025,7 +5072,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
                 // live illegal-PV emitter for anyone running MultiPV>1.
                 // Printing an illegal PV move is a critical bug, so this logic
                 // is shared, not re-derived.
-                let line_pv = build_pv_string(info, board, depth);
+                let line_pv = build_pv_string(info, board, depth, sc);
                 let line_score = crate::tt::format_uci_score(sc, crate::tt::wdl_material(board));
                 let s_elapsed = info.start_time.elapsed().as_millis() as u64;
                 let s_global = info.global_nodes.load(Ordering::Relaxed)
@@ -5610,6 +5657,15 @@ macro_rules! trace_node {
     };
 }
 
+/// True when a TT entry carries an actual search bound (main search `depth >= 0`
+/// or quiescence `depth == -1`) rather than an eval-only cache stub (`depth == -2`,
+/// sentinel `score == -INFINITY`). Any reader inspecting `tt_entry.score` must
+/// require this so eval-only stubs do not masquerade as real upper bounds.
+#[inline]
+fn tt_has_search_bound(entry: &TTEntry) -> bool {
+    entry.hit && entry.flag != TT_FLAG_NONE && entry.depth >= -1
+}
+
 /// Negamax alpha-beta search.
 /// Main negamax search with all pruning, extensions, and reductions.
 fn negamax(
@@ -5704,30 +5760,6 @@ fn negamax(
 
     // Prefetch TT bucket early to hide memory latency
     info.tt.prefetch(board.hash);
-
-    // Threat-aware history indexing: upgrade from pawn-only to all-enemy-pieces.
-    // `enemy_attacks` keys the 4D main history slot (from_threatened, to_threatened);
-    // broader threat coverage → finer move-ordering distinctions.
-    // Cost: 8-12 extra magic lookups per node, only at non-QS non-TT-cut nodes.
-    let them_color = flip_color(board.side_to_move);
-    let enemy_attacks: u64 = board.attacks_by_color(them_color);
-
-    // Pawn-specific threat count kept separate: RFP margin adjustment and
-    // LMR_THREAT_DIV are tuned on the pawn-only scale.
-    let their_pawns = board.pieces[PAWN as usize] & board.colors[them_color as usize];
-    let enemy_pawn_attacks: u64 = if them_color == WHITE {
-        ((their_pawns & !0x0101010101010101u64) << 7) | ((their_pawns & !0x8080808080808080u64) << 9)
-    } else {
-        ((their_pawns & !0x8080808080808080u64) >> 7) | ((their_pawns & !0x0101010101010101u64) >> 9)
-    };
-    let our_non_pawns = board.colors[board.side_to_move as usize]
-        & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
-    let has_pawn_threats = (enemy_pawn_attacks & our_non_pawns) != 0;
-    let threat_count = popcount(enemy_pawn_attacks & our_non_pawns) as i32;
-    // our_defenses signal for futility widener: count of our non-pawn
-    // pieces under any enemy attack (pawn OR piece). Widens margin in
-    // tactical positions. Uses existing enemy_attacks — no new bitboard.
-    let any_threat_count = popcount(enemy_attacks & our_non_pawns) as i32;
 
     // (PV length already cleared at function entry, before early returns.)
 
@@ -6079,8 +6111,9 @@ fn negamax(
                             || is_promotion(tt_move);
                         if !tt_is_cap && tt_piece != NO_PIECE {
                             let bonus = history_bonus(depth);
+                            let tt_enemy_attacks = board.attacks_by_color(flip_color(board.side_to_move));
                             History::update_history(
-                                info.history.main_entry(move_from(tt_move), move_to(tt_move), enemy_attacks),
+                                info.history.main_entry(move_from(tt_move), move_to(tt_move), tt_enemy_attacks),
                                 bonus,
                             );
                         } else if tt_is_cap && tt_piece != NO_PIECE {
@@ -6292,19 +6325,21 @@ fn negamax(
         }
     }
 
-    // Null-move pruning
+    // Null-move pruning setup (cheap masks; full enemy_attacks is deferred
+    // until after Razoring and RFP so early cutoffs skip slider generation).
     let us = board.side_to_move;
+    let them_color = flip_color(us);
     let stm_non_pawn = board.colors[us as usize]
         & !(board.pieces[PAWN as usize] | board.pieces[KING as usize]);
     // Guard against consecutive null moves
     let prev_was_null = !board.undo_stack.is_empty()
         && board.undo_stack[board.undo_stack.len() - 1].mv == NO_MOVE;
-    // King-zone-pressure gate: skip NMP when enemy has many attackers
-    // on our king zone. A null move in an attacking position gives
-    // opponent an extra tempo at the worst moment.
-    let our_king_sq = board.king_sq(board.side_to_move);
-    let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
-    let king_zone_pressure = popcount(enemy_attacks & king_zone) as i32;
+
+    // Pawn-only threat bitboard (two shifts): needed by RFP below and reused
+    // by `attacks_by_color_with_pawns` and LMR if the node survives RFP.
+    let their_pawns = board.pieces[PAWN as usize] & board.colors[them_color as usize];
+    let enemy_pawn_attacks: u64 = crate::setwise::pawn_attacks_setwise(their_pawns, them_color);
+    let has_pawn_threats = (enemy_pawn_attacks & stm_non_pawn) != 0;
 
     // RFP runs BEFORE NMP (consensus order: SF/Obsidian/Berserk all
     // run the free static prune first, so the null search only sees nodes
@@ -6451,6 +6486,15 @@ fn negamax(
         }
     }
 
+
+    // Full enemy attack map, deferred past TB, cuckoo, TT, Razoring, and RFP
+    // cutoffs. Reuses `enemy_pawn_attacks` computed above.
+    let enemy_attacks: u64 = board.attacks_by_color_with_pawns(them_color, enemy_pawn_attacks);
+    let threat_count = popcount(enemy_pawn_attacks & stm_non_pawn) as i32;
+    let any_threat_count = popcount(enemy_attacks & stm_non_pawn) as i32;
+    let our_king_sq = board.king_sq(us);
+    let king_zone = crate::attacks::king_attacks(our_king_sq as u32) | (1u64 << our_king_sq);
+    let king_zone_pressure = popcount(enemy_attacks & king_zone) as i32;
 
     let nmp_threat_margin =
         (king_zone_pressure - (tp10(&NMP_KING_ZONE_MAX_10X) - 1)).max(0) * 64
@@ -6600,7 +6644,9 @@ fn negamax(
     let probcut_min_depth_10x = tp(&PROBCUT_MIN_DEPTH_10X)
         + (tp(&PROBCUT_ROOT_MIN_DEPTH_10X) * probcut_fade_num) / probcut_fade_span;
     let probcut_min_depth = (probcut_min_depth_10x + 5) / 10;
-    let probcut_tt_noshot = if tt_hit && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK) {
+    let probcut_tt_noshot = if tt_has_search_bound(&tt_entry)
+        && tt_entry.depth >= depth - tp(&PROBCUT_TT_DEPTH_SLACK)
+    {
         let adj_score = score_from_tt(tt_entry.score, ply, board.halfmove);
         (tt_entry.flag == TT_FLAG_UPPER || tt_entry.flag == TT_FLAG_EXACT)
             && adj_score < probcut_beta
@@ -7405,7 +7451,9 @@ let singular_beta = tt_score_local - depth;
                 }
 
                 // LMR correction: TT bound already below alpha.
-                if tt_hit && tt_entry.flag != TT_FLAG_NONE {
+                // Exclude eval-only stubs (depth == -2, sentinel score -INFINITY),
+                // whose sentinel score would otherwise always satisfy <= alpha.
+                if tt_has_search_bound(&tt_entry) {
                     let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                     // TT already says this node can't beat alpha.
                     if tt_score_node <= alpha {
@@ -7580,8 +7628,8 @@ let singular_beta = tt_score_local - depth;
                     }
 
                     // TT-says-below-alpha term, applied to noisy moves
-                    // too. Same tunables as the quiet block.
-                    if tt_hit && tt_entry.flag != TT_FLAG_NONE {
+                    // too. Same tunables and eval-stub guard as the quiet block.
+                    if tt_has_search_bound(&tt_entry) {
                         let tt_score_node = score_from_tt(tt_entry.score, ply, board.halfmove);
                         if tt_score_node <= alpha {
                             reduction += clock_blend(info.root_depth, tp(&LMR_TTALPHA_CENTI), tp(&LMR_TTALPHA_SHALLOW_CENTI));
@@ -8572,7 +8620,9 @@ fn quiescence_with_depth(
     // without this, an inflated near-50mr TT lower bound replaces
     // stand_pat and triggers the `best_score >= beta` return below —
     // bypassing the gate that exists for exactly this case.
-    if tt_hit && tt_halfmove_ok(score_from_tt(tt_entry.score, ply, board.halfmove), board.halfmove) {
+    if tt_has_search_bound(&tt_entry)
+        && tt_halfmove_ok(score_from_tt(tt_entry.score, ply, board.halfmove), board.halfmove)
+    {
         // 50mr downgrade applies here too. A downgraded mate becomes a
         // TB-band value and is still filtered by !is_decisive below; a
         // downgraded TB score becomes the highest non-decisive value and
@@ -9539,6 +9589,20 @@ mod tests {
         assert_ne!(select_smp_candidate(&cands, true), Some(0));
     }
 
+    /// When every thread is getting mated, pick the line that resists longest.
+    #[test]
+    fn smp_selection_prefers_longest_mated_line() {
+        let c = |mv: Move, score: i32, is_main: bool| SmpCandidate {
+            mv, score, depth: 10, sel_depth: 12, ponder: NO_MOVE, is_main,
+        };
+        let cands = [
+            c(make_move(4, 12, FLAG_NONE), -MATE_SCORE + 3, true),
+            c(make_move(4, 5, FLAG_NONE), -MATE_SCORE + 9, false),
+            c(make_move(4, 3, FLAG_NONE), -MATE_SCORE + 7, false),
+        ];
+        assert_eq!(select_smp_candidate(&cands, true), Some(1));
+    }
+
     #[test]
     fn helper_refresh_updates_syzygy_probe_depth() {
         let mut main = SearchInfo::new(1);
@@ -9936,9 +10000,9 @@ mod tests {
     ///     updates produce equal magnitude changes from 0).
     /// Test shim: the tables are atomic; the unit tests reason about plain values.
     fn upd_test(e: &mut i32, scaled_err: i32, cap_div_10x: i32) {
-        let a = std::sync::atomic::AtomicI32::new(*e);
+        let a = std::sync::atomic::AtomicI16::new(*e as i16);
         update_corr_entry(&a, scaled_err, cap_div_10x);
-        *e = a.load(Ordering::Relaxed);
+        *e = a.load(Ordering::Relaxed) as i32;
     }
 
     #[test]
@@ -10635,5 +10699,29 @@ mod tests {
         capped.ph_fl_on_root_fail_low();
         assert_eq!(capped.ponderhit_soft.load(Ordering::Relaxed), abs);
         assert_eq!(capped.ponderhit_time.load(Ordering::Relaxed), abs);
+    }
+
+    #[test]
+    fn tt_has_search_bound_rejects_eval_only_stubs() {
+        let tt = TT::new(1);
+        let h = 0x1234_5678_9ABC_DEF0u64;
+        // Eval-only stub (depth -2, sentinel score -INFINITY, UPPER)
+        tt.store(h, -2, -INFINITY, TT_FLAG_UPPER, NO_MOVE, 42, false);
+        let stub = tt.probe(h);
+        assert!(stub.hit);
+        assert_eq!(stub.depth, -2);
+        assert!(!tt_has_search_bound(&stub), "eval-only stub must not count as a search bound");
+
+        // QS bound (depth -1) and main bound (depth 1) must be accepted.
+        let h_qs = h ^ 1;
+        tt.store(h_qs, -1, 50, TT_FLAG_LOWER, NO_MOVE, 42, false);
+        assert!(tt_has_search_bound(&tt.probe(h_qs)));
+
+        let h_main = h ^ 2;
+        tt.store(h_main, 1, 50, TT_FLAG_EXACT, NO_MOVE, 42, true);
+        assert!(tt_has_search_bound(&tt.probe(h_main)));
+
+        // Miss is rejected.
+        assert!(!tt_has_search_bound(&TTEntry::miss()));
     }
 }

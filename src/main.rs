@@ -753,9 +753,15 @@ fn main() {
                 let handles: Vec<_> = (0..threads).map(|i| {
                     let np = nnue_owned.clone();
                     let b = barrier.clone();
-                    std::thread::spawn(move || {
-                        search::bench_timed(depth, np.as_deref(), i == 0, Some(&b))
-                    })
+                    // Same 16 MB stack as datagen workers and the UCI search
+                    // thread: the default spawned-thread stack is too small for
+                    // a full-depth recursive search.
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn(move || {
+                            search::bench_timed(depth, np.as_deref(), i == 0, Some(&b))
+                        })
+                        .expect("failed to spawn bench thread")
                 }).collect();
                 let mut total_nodes = 0u64;
                 let mut elapsed = std::time::Duration::ZERO;
@@ -791,6 +797,18 @@ fn main() {
             let mut acc = NNUEAccumulator::new(net.hidden_size);
             let mut tstack = ThreatStack::new(net.hidden_size);
             tstack.active = net.has_threats;
+            // evaluate_nnue reads the threat half from `tstack` as-is; it never
+            // computes it. Every mode therefore has to bring the stack up to
+            // date for the board it evaluates, the way search does before its
+            // own evaluate_nnue call (otherwise threat nets are timed, and
+            // their mean_eval reported, with the previous position's threats).
+            let threats_from_scratch = |ts: &mut ThreatStack, board: &Board| {
+                if ts.active {
+                    ts.invalidate();
+                    ts.ensure_computed(&net.threat_weights, net.num_threat_features,
+                                       net.num_pawn_pair_features, board);
+                }
+            };
 
             let bench_positions: Vec<String> = if epd.is_empty() {
                 // Same positions as `coda bench` (49-position list, see search::BENCH_POSITIONS).
@@ -814,6 +832,7 @@ fn main() {
             for fen in positions_slice {
                 let board = Board::from_fen(fen);
                 acc.force_recompute(&net, &board);
+                threats_from_scratch(&mut tstack, &board);
                 let _ = evaluate_nnue(&board, &net, &mut acc, &tstack);
             }
 
@@ -837,6 +856,7 @@ fn main() {
                         // `force_recompute`. Real production first-touch cost is
                         // measured by `--mode refresh` below.
                         acc.force_recompute(&net, &board);
+                        threats_from_scratch(&mut tstack, &board);
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
                         count += 1;
@@ -852,9 +872,7 @@ fn main() {
                         // (SIMD). Mirrors what happens on a king-bucket cross
                         // in real search when Finny has no cached state.
                         acc.invalidate_for_bench();
-                        if tstack.active {
-                            tstack.invalidate();
-                        }
+                        threats_from_scratch(&mut tstack, &board);
                         acc.materialize(&net, &board);
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
@@ -867,10 +885,11 @@ fn main() {
                 use crate::types::move_from;
                 for fen in positions_slice {
                     let mut board = Board::from_fen(fen);
+                    // Threat deltas come from make_move, as in search.
+                    board.generate_threat_deltas = tstack.active;
+                    board.generate_pawn_pair_deltas = tstack.active && net.num_pawn_pair_features > 0;
                     acc.force_recompute(&net, &board);
-                    if tstack.active {
-                        tstack.ensure_computed(&net.threat_weights, net.num_threat_features, net.num_pawn_pair_features, &board);
-                    }
+                    threats_from_scratch(&mut tstack, &board);
                     let legal = generate_legal_moves(&board);
                     if legal.len == 0 { continue; }
                     // Pick the first legal quiet we can make/unmake cleanly.
@@ -880,12 +899,23 @@ fn main() {
                         let moved_pt = board.piece_type_at(move_from(mv));
                         let captured_pt = board.captured_piece_type(mv);
                         let dirty = build_dirty_piece(mv, us, moved_pt, captured_pt, &board.castle_rooks, &net);
-                        if !board.make_move(mv) { break; }
                         acc.push(dirty);
+                        if tstack.active { tstack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
+                        if !board.make_move(mv) {
+                            acc.pop();
+                            if tstack.active { tstack.pop(); }
+                            break;
+                        }
+                        if tstack.active {
+                            tstack.absorb_deltas(&board);
+                            tstack.ensure_computed(&net.threat_weights, net.num_threat_features,
+                                                   net.num_pawn_pair_features, &board);
+                        }
                         let s = evaluate_nnue(&board, &net, &mut acc, &tstack);
                         sum = sum.wrapping_add(s as i64);
                         board.unmake_move();
                         acc.pop();
+                        if tstack.active { tstack.pop(); }
                         count += 1;
                     }
                 }
@@ -1034,9 +1064,15 @@ fn main() {
                 let stm = entry.pos.side_to_move();
                 if entry.pos.is_checked(stm) { in_check += 1; }
 
-                // Check if destination has a piece (capture)
+                // Capture: an occupied destination, except castling (binpack
+                // encodes it king-to-own-rook), plus en passant (empty
+                // destination).
+                use sfbinpack::chess::r#move::MoveType as BpMoveType;
                 let dest_piece = entry.pos.piece_at(entry.mv.to());
-                if dest_piece != sfbinpack::chess::piece::Piece::NONE {
+                if (dest_piece != sfbinpack::chess::piece::Piece::NONE
+                    && entry.mv.mtype() != BpMoveType::Castle)
+                    || entry.mv.mtype() == BpMoveType::EnPassant
+                {
                     is_capture += 1;
                 }
                 if entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::Promotion {
@@ -1107,7 +1143,10 @@ fn main() {
                 }
                 prev_ply = ply;
             }
-            if cur > 0 { lens.push(cur); }
+            // At EOF the open chain is complete. When the loop stopped on the
+            // `-c` target instead, `cur` holds only the first entry of the next
+            // chain; counting it would add a fake singleton.
+            if cur > 0 && (lens.len() as u64) < target { lens.push(cur); }
             let n = lens.len().max(1);
             let total: u64 = lens.iter().map(|&x| x as u64).sum();
             let avg = total as f64 / n as f64;
@@ -1178,7 +1217,16 @@ fn main() {
             if data.len() < 9 {
                 eprintln!("Error: file too short to be a .nnue"); std::process::exit(1);
             }
+            let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            // Only v6+ headers carry a flags byte at offset 8; in a v5 file
+            // that byte is already weight data, and patching it corrupts the
+            // net.
+            if magic != crate::nnue::NNUE_MAGIC || !(6..=11).contains(&version) {
+                eprintln!("Error: {} is not a v6-v11 .nnue (magic 0x{:08X}, version {}); \
+                    no flags byte to patch", input, magic, version);
+                std::process::exit(1);
+            }
             let flags = data[8];
             let extended_kb = flags & 128 != 0;
             let bit5 = flags & 32 != 0;
@@ -2621,6 +2669,14 @@ fn run_split_binpack(input: &str, output: &str, parts: usize) {
             break;
         }
         let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+        // A block whose declared size runs past EOF is truncated: stop before
+        // it, so it lands in the "trailing bytes dropped" count instead of
+        // being copied into a part as a broken final block.
+        if off + 8 + size > total {
+            eprintln!("WARNING: block at offset {} declares {} bytes but the file ends at {} — truncated, dropped",
+                      off, size, total);
+            break;
+        }
         starts.push(off);
         off += 8 + size;
     }
@@ -2961,7 +3017,10 @@ fn run_eval_dist(input: &str, n: usize, nnue_path: &Option<String>, csv: &Option
         // QS leaves. (The .min-v2.v6 binpacks are already quiet-filtered at
         // creation; this is belt-and-suspenders for raw binpacks.)
         if quiet_only {
-            let is_capture = entry.pos.piece_at(entry.mv.to()) != sfbinpack::chess::piece::Piece::NONE
+            // Castling is encoded king-to-own-rook, so its destination is
+            // occupied without being a capture.
+            let is_capture = (entry.pos.piece_at(entry.mv.to()) != sfbinpack::chess::piece::Piece::NONE
+                && entry.mv.mtype() != sfbinpack::chess::r#move::MoveType::Castle)
                 || entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::EnPassant;
             let is_promo = entry.mv.mtype() == sfbinpack::chess::r#move::MoveType::Promotion;
             if is_capture || is_promo { continue; }

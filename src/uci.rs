@@ -394,6 +394,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 ponder_bank_ms = 0;
                 last_hit = false;
                 last_tm = None;
+                ponder_limits = None;
                 // Wait for any active search to finish before clearing state
                 if let Some(handle) = search_handle.take() {
                     suppress_bestmove.store(true, Ordering::Relaxed);
@@ -415,6 +416,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 }
                 info.tt.clear();
                 info.history.clear();
+                crate::thread_pool::new_game();
                 info.cont.clear();
                 info.clear_correction_history();
                 info.clear_pawn_hist(); // was missing — stale data leaked between games
@@ -851,8 +853,17 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         // non-zero here guarantees the soft/floor reads in the
                         // fresh-search block below see the matching values.
                         let wait_start = std::time::Instant::now();
-                        if is_ponder_search && !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
-                            && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        // Whether the ponder search ended BEFORE a ponderhit
+                        // (it reached its depth limit while still pondering).
+                        // Only then has no post-hit time management run, so
+                        // only then is a fresh search below needed to use the
+                        // budget. If the search was still running at the hit,
+                        // its post-hit TM already decided when to stop, and a
+                        // fresh search would overrule an early stop.
+                        let ended_before_ponderhit = is_ponder_search
+                            && !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
+                            && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0;
+                        if ended_before_ponderhit {
                             while !ext_stop.load(std::sync::atomic::Ordering::Relaxed)
                                 && si.ponderhit_time.load(std::sync::atomic::Ordering::Acquire) == 0 {
                                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -872,7 +883,7 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                         // than it would cold. The engine still gets the "ponder benefit"
                         // — just as extra depth rather than instant emit.
                         let mut fresh_elapsed = std::time::Duration::ZERO;
-                        if is_ponder_search && !ext_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if ended_before_ponderhit && !ext_stop.load(std::sync::atomic::Ordering::Relaxed) {
                             let our_inc = if search_board.side_to_move == crate::types::WHITE {
                                 limits.winc
                             } else {
@@ -1105,6 +1116,14 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 // detect "was a ponder" via the handle alone).
                 if ponder_limits.is_some() {
                     pondermiss_pending = true;
+                    // The abandoned ponder search was paid a share of the
+                    // ponder bank at its `go ponder` and never got to use it;
+                    // refund it, otherwise every miss leaks 1/PONDER_BANK_SPREAD
+                    // of the bank. Nothing to settle for this move either.
+                    if let Some(prev) = last_tm.take() {
+                        ponder_bank_ms += prev.credit;
+                    }
+                    ponder_limits = None;
                 }
                 // Wait for search thread to finish and recover SearchInfo
                 if let Some(handle) = search_handle.take() {
@@ -1439,14 +1458,9 @@ pub fn uci_loop_with_nnue(nnue_path: Option<&str>, book_path: Option<&str>) {
                 }
                 parse_option(&tokens, &mut info, &mut num_threads, &line);
                 // Handle book options separately
-                let mut ni = 0; let mut vi = 0;
-                for i in 0..tokens.len() {
-                    if tokens[i] == "name" { ni = i + 1; }
-                    if tokens[i] == "value" { vi = i + 1; }
-                }
-                if ni > 0 && vi > 0 && vi < tokens.len() {
+                if let Some((ni, vi)) = setoption_indices(&tokens) {
                     match tokens[ni] {
-                        "OwnBook" => { use_book = tokens[vi] == "true"; }
+                        "OwnBook" => { use_book = tokens[vi].eq_ignore_ascii_case("true"); }
                         "UCI_Chess960" => {
                             crate::types::set_chess960(tokens[vi].eq_ignore_ascii_case("true"));
                         }
@@ -1793,12 +1807,15 @@ fn parse_go(tokens: &[&str]) -> SearchLimits {
             "nodes" => {
                 idx += 1;
                 if idx < tokens.len() {
-                    limits.nodes = tokens[idx].parse().unwrap_or(0);
+                    // 0 is the internal "no node limit" sentinel, so an
+                    // explicit `go nodes 0` would search unbounded. Treat it
+                    // as the smallest real limit.
+                    if let Ok(n) = tokens[idx].parse::<u64>() { limits.nodes = n.max(1); }
                 }
             }
             "infinite" => {
                 limits.infinite = true;
-                limits.depth = 100;
+                limits.depth = crate::search::ROOT_DEPTH_MAX;
             }
             _ => {}
         }
@@ -1819,6 +1836,16 @@ fn parse_go(tokens: &[&str]) -> SearchLimits {
 /// (`value "C:\Program Files\Syzygy"`). Strip a matched surrounding pair so
 /// the literal quotes don't become part of the path — this is why a spaced
 /// path can work from the console (typed unquoted) yet fail under a GUI.
+/// Token indices of the option name and value in `setoption name X value Y`:
+/// the first `name`, and the first `value` after it. Taking the LAST match
+/// (as before) mis-split any value that itself contained the token `value`
+/// or `name`, e.g. a book path with a space before such a word.
+fn setoption_indices(tokens: &[&str]) -> Option<(usize, usize)> {
+    let n = tokens.iter().position(|&t| t == "name")? + 1;
+    let v = n + tokens[n..].iter().position(|&t| t == "value")? + 1;
+    (n < v - 1 && v < tokens.len()).then_some((n, v))
+}
+
 fn setoption_value(line: &str) -> Option<&str> {
     line.find(" value ").map(|i| {
         let v = line[i + " value ".len()..].trim();
@@ -1830,7 +1857,17 @@ fn setoption_value(line: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod setoption_value_tests {
-    use super::setoption_value;
+    use super::{setoption_indices, setoption_value};
+
+    #[test]
+    fn indices_take_first_name_and_value() {
+        let t: Vec<&str> = "setoption name BookFile value /b/value x.bin".split_whitespace().collect();
+        assert_eq!(setoption_indices(&t), Some((2, 4)));
+        let t: Vec<&str> = "setoption name Hash value".split_whitespace().collect();
+        assert_eq!(setoption_indices(&t), None);
+        let t: Vec<&str> = "setoption name value 5".split_whitespace().collect();
+        assert_eq!(setoption_indices(&t), None);
+    }
 
     #[test]
     fn plain_spaced_path_preserved() {
@@ -1867,13 +1904,7 @@ mod setoption_value_tests {
 fn parse_option(tokens: &[&str], info: &mut SearchInfo, num_threads: &mut usize, line: &str) {
     // setoption name X value Y
     // Find "name" and "value" positions
-    let mut name_idx = 0;
-    let mut value_idx = 0;
-    for i in 0..tokens.len() {
-        if tokens[i] == "name" { name_idx = i + 1; }
-        if tokens[i] == "value" { value_idx = i + 1; }
-    }
-    if name_idx == 0 || value_idx == 0 || value_idx >= tokens.len() { return; }
+    let Some((name_idx, value_idx)) = setoption_indices(tokens) else { return; };
 
     let name = tokens[name_idx];
     let value = tokens[value_idx];
@@ -2055,14 +2086,17 @@ pub fn parse_uci_move(board: &Board, s: &str) -> Option<Move> {
     let from = crate::types::square(from_file, from_rank);
     let to = crate::types::square(to_file, to_rank);
 
-    // Detect promotion suffix
-    let promo_pt = if bytes.len() > 4 {
-        match bytes[4] {
+    // Promotion suffix. Anything else after the four squares is malformed
+    // and rejected; it used to be ignored, so "e7e8x" was played as a queen
+    // promotion and "e7e8N" (upper-case, sent by some GUIs) as a queen too.
+    if bytes.len() > 5 { return None; }
+    let promo_pt = if bytes.len() == 5 {
+        match bytes[4].to_ascii_lowercase() {
             b'q' => Some(FLAG_PROMOTE_Q),
             b'r' => Some(FLAG_PROMOTE_R),
             b'b' => Some(FLAG_PROMOTE_B),
             b'n' => Some(FLAG_PROMOTE_N),
-            _ => None,
+            _ => return None,
         }
     } else {
         None
@@ -2518,5 +2552,24 @@ mod tests {
         assert!(fresh_wdl >= 19000, "halfmove 0: expected definite win, got {}", fresh_wdl);
         assert_eq!(stale_wdl, 1, "halfmove 90: expected cursed win (1), got {}", stale_wdl);
         assert!(!crate::tt::is_decisive(root_tb_report_score(stale_wdl)));
+    }
+}
+
+#[cfg(test)]
+mod parse_uci_move_suffix_tests {
+    use super::parse_uci_move;
+    use crate::board::Board;
+    use crate::types::*;
+
+    #[test]
+    fn promotion_suffix_is_strict() {
+        crate::init();
+        let b = Board::from_fen("8/4P3/8/8/8/8/k7/4K3 w - - 0 1");
+        assert_eq!(move_flags(parse_uci_move(&b, "e7e8n").unwrap()), FLAG_PROMOTE_N);
+        assert_eq!(move_flags(parse_uci_move(&b, "e7e8N").unwrap()), FLAG_PROMOTE_N);
+        assert_eq!(move_flags(parse_uci_move(&b, "e7e8").unwrap()), FLAG_PROMOTE_Q);
+        assert!(parse_uci_move(&b, "e7e8x").is_none());
+        assert!(parse_uci_move(&b, "e7e8qq").is_none());
+        assert!(parse_uci_move(&b, "e1d1x").is_none());
     }
 }
