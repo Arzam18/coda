@@ -1183,8 +1183,8 @@ pub struct CorrTables {
     /// Non-pawn correction history: [stm][color][nonpawn_hash % size]
     np: Box<[[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]; 2]>,
     /// Paired continuation correction: [prev_piece][prev_to][cur_piece][cur_to],
-    /// go_piece 1-12 (slot 0 unused). Read/updated at ply-2 and ply-4 offsets.
-    cont: Box<[[[[std::sync::atomic::AtomicI16; 64]; 13]; 64]; 13]>,
+    /// packed 0..12 (CONT_PLANES). Read/updated at ply-2 and ply-4 offsets.
+    cont: Box<[[[[std::sync::atomic::AtomicI16; 64]; crate::movepicker::CONT_PLANES]; 64]; crate::movepicker::CONT_PLANES]>,
     /// Transition correction history: [stm][(hash(ply-1) ^ hash(ply)) % size]
     trans: Box<[[std::sync::atomic::AtomicI16; CORR_HIST_SIZE]; 2]>,
 }
@@ -1217,6 +1217,42 @@ impl CorrTables {
 }
 const CORR_HIST_LIMIT: i32 = 1024;    // Consensus (SF, Obsidian)
 
+
+/// Per-ply search state packed into a single 64-byte cache line so every
+/// interior node touches 1 cache line instead of 10 scattered arrays.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct PlyState {
+    pub checkers_hint: (u64, Bitboard),
+    pub eval_hint_hash: u64,
+    pub eval_hint_val: i32,
+    pub static_eval: i32,
+    pub reduction: i32,
+    pub double_ext_count: i32,
+    pub cutoff_count: i32,
+    pub excluded_move: Move,
+    pub moved_piece: u8, // Piece 0..11, NO_PIECE (12) = none/null
+    pub moved_to: u8,
+    pub tt_pv: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<PlyState>() == 64);
+
+impl PlyState {
+    pub const EMPTY: Self = Self {
+        checkers_hint: (0, 0),
+        eval_hint_hash: 0,
+        eval_hint_val: 0,
+        static_eval: 0,
+        reduction: 0,
+        double_ext_count: 0,
+        cutoff_count: 0,
+        excluded_move: NO_MOVE,
+        moved_piece: NO_PIECE,
+        moved_to: 0,
+        tt_pv: false,
+    };
+}
 
 /// Search limits.
 #[derive(Clone)]
@@ -1770,8 +1806,8 @@ pub struct SearchInfo {
     /// inside its own verification subtree (all peers: Alexandria,
     /// Stormphrax use nmpMinPly / nmp_min_ply). Default 0 = no barrier.
     pub nmp_min_ply: i32,
-    /// Triangular PV table
-    pub pv_table: [[Move; MAX_PLY + 1]; MAX_PLY + 1],
+    /// Triangular PV table (boxed off-struct so 51.8 KB doesn't bloat SearchInfo)
+    pub pv_table: Box<[[Move; MAX_PLY + 1]; MAX_PLY + 1]>,
     pub pv_len: [usize; MAX_PLY + 1],
     /// MultiPV: number of top root lines to report (analysis only). Default 1.
     pub multipv: usize,
@@ -1783,41 +1819,10 @@ pub struct SearchInfo {
     /// moves (main thread and helpers alike). Set on every `go`, so it never
     /// leaks into the next search.
     pub root_allow: Vec<Move>,
-    static_evals: [i32; MAX_PLY + 1],
-    /// Checkers handed from parent to child: slot `ply` holds the hash of the
-    /// position the parent reached at that ply and its checker set, which the
-    /// parent computes anyway (`gives_check`). The child reuses it only on an
-    /// exact hash match, so a null-move child, a position the parent never
-    /// wrote, or a stale slot falls back to `Board::checkers`.
-    checkers_hint: [(u64, Bitboard); MAX_PLY + 1],
-    /// Raw (halfmove-independent, uncorrected) static eval handed from parent
-    /// to child, same contract as `checkers_hint`: slot `ply` holds the hash of
-    /// the position and the value `info.eval` returned for it. Child-eval LMR
-    /// evaluates the child before choosing its reduction; the child then reuses
-    /// that value instead of paying for a second NNUE evaluation.
-    eval_hint: [(u64, i32); MAX_PLY + 1],
-    /// Per-ply tt_pv, so a child can inherit its parent's PV-region flag.
-    tt_pv_stack: [bool; MAX_PLY + 1],
-    /// LMR reduction applied at each ply (for hindsight reduction gating)
-    reductions: [i32; MAX_PLY + 1],
-    /// Excluded move for singular extension verification search (always NoMove when disabled)
-    pub excluded_move: [Move; MAX_PLY + 1],
-    /// Double extension counter — propagated from parent, capped to prevent search explosion
-    double_ext_count: [i32; MAX_PLY + 1],
-    /// Per-ply beta-cutoff counter (SF cutoffCnt). Incremented at the fail-high
-    /// site; each node clears its GRANDCHILD slot on entry so
-    /// `cutoff_count[ply+1]` reflects only fail-highs under this node's own
-    /// subtree. Read in LMR: a child ply that keeps failing high means
-    /// refutations come easy there — reduce late moves more. +4 padding
-    /// allows unconditional ply+2 indexing.
-    cutoff_count: [i32; MAX_PLY + 4],
-    /// Per-ply moved piece (go_piece index 1-12, 0=none). Set before make_move.
-    /// Used for correct cont hist lookups at ply-2+ (avoids stale board.piece_at).
-    moved_piece_stack: [u8; MAX_PLY + 1],
-    /// Per-ply move destination square. Used alongside moved_piece_stack.
-    moved_to_stack: [u8; MAX_PLY + 1],
-    /// Pawn history: [pawn_hash & (PAWN_HIST_SIZE - 1)][piece 1-12][to_square] (slot 0 unused)
-    pawn_hist: Box<[[[i16; 64]; 13]; PAWN_HIST_SIZE]>,
+    /// Per-ply search state (+4 padding allows unconditional ply+2 indexing).
+    pub ply_state: [PlyState; MAX_PLY + 4],
+    /// Pawn history: [pawn_hash & (PAWN_HIST_SIZE - 1)][piece 0-11][to_square]
+    pawn_hist: Box<[[[i16; 64]; crate::movepicker::CONT_PLANES]; PAWN_HIST_SIZE]>,
     /// Correction-history tables, shared by all threads of a search.
     corr: std::sync::Arc<CorrTables>,
     pub nnue_net: Option<std::sync::Arc<crate::nnue::NNUENet>>,
@@ -1933,17 +1938,8 @@ impl SearchInfo {
             trace_hashes: Vec::new(),
             trace_line_mv: Vec::new(),
             nmp_min_ply: 0,
-            static_evals: [0; MAX_PLY + 1],
-            checkers_hint: [(0, 0); MAX_PLY + 1],
-            eval_hint: [(0, 0); MAX_PLY + 1],
-            tt_pv_stack: [false; MAX_PLY + 1],
-            reductions: [0; MAX_PLY + 1],
-            excluded_move: [NO_MOVE; MAX_PLY + 1],
-            double_ext_count: [0; MAX_PLY + 1],
-            cutoff_count: [0; MAX_PLY + 4],
-            moved_piece_stack: [0; MAX_PLY + 1],
-            moved_to_stack: [0; MAX_PLY + 1],
-            pv_table: [[NO_MOVE; MAX_PLY + 1]; MAX_PLY + 1],
+            ply_state: [PlyState::EMPTY; MAX_PLY + 4],
+            pv_table: alloc_zeroed_box(),
             pv_len: [0; MAX_PLY + 1],
             multipv: 1,
             root_ban: Vec::new(),
@@ -2269,7 +2265,7 @@ impl SearchInfo {
 
     pub fn clear_pawn_hist(&mut self) {
         for entry in self.pawn_hist.iter_mut() {
-            *entry = [[0i16; 64]; 13];
+            *entry = [[0i16; 64]; crate::movepicker::CONT_PLANES];
         }
     }
 
@@ -2761,15 +2757,17 @@ pub fn build_dirty_piece(
 #[inline]
 fn cont_corr_value(info: &SearchInfo, ply: usize) -> i64 {
     if ply < 2 { return 0; }
-    let cur_p = info.moved_piece_stack[ply - 1] as usize;
-    let cur_t = info.moved_to_stack[ply - 1] as usize;
-    if cur_p == 0 || cur_p >= 13 || cur_t >= 64 { return 0; }
+    let cur = &info.ply_state[ply - 1];
+    let cur_p = cur.moved_piece as usize;
+    let cur_t = cur.moved_to as usize;
+    if cur_p >= crate::movepicker::CONT_PLANES || cur_t >= 64 { return 0; }
     let mut sum = 0i64;
     for off in [2usize, 4] {
         if ply >= off {
-            let pp = info.moved_piece_stack[ply - off] as usize;
-            let pt = info.moved_to_stack[ply - off] as usize;
-            if pp != 0 && pp < crate::movepicker::CONT_PLANES && pt < 64 {
+            let prev = &info.ply_state[ply - off];
+            let pp = prev.moved_piece as usize;
+            let pt = prev.moved_to as usize;
+            if pp < crate::movepicker::CONT_PLANES && pt < 64 {
                 sum += info.corr.cont[pp][pt][cur_p][cur_t].load(Ordering::Relaxed) as i64;
             }
         }
@@ -2803,14 +2801,16 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
             }
             // cont_corr rows: same index derivation as cont_corr_value.
             if ply >= 2 {
-                let cur_p = info.moved_piece_stack[ply - 1] as usize;
-                let cur_t = info.moved_to_stack[ply - 1] as usize;
-                if cur_p != 0 && cur_p < 13 && cur_t < 64 {
+                let cur = &info.ply_state[ply - 1];
+                let cur_p = cur.moved_piece as usize;
+                let cur_t = cur.moved_to as usize;
+                if cur_p < crate::movepicker::CONT_PLANES && cur_t < 64 {
                     for off in [2usize, 4] {
                         if ply >= off {
-                            let pp = info.moved_piece_stack[ply - off] as usize;
-                            let pt = info.moved_to_stack[ply - off] as usize;
-                            if pp != 0 && pp < crate::movepicker::CONT_PLANES && pt < 64 {
+                            let prev = &info.ply_state[ply - off];
+                            let pp = prev.moved_piece as usize;
+                            let pt = prev.moved_to as usize;
+                            if pp < crate::movepicker::CONT_PLANES && pt < 64 {
                                 _mm_prefetch(&info.corr.cont[pp][pt][cur_p][cur_t] as *const std::sync::atomic::AtomicI16 as *const i8, _MM_HINT_T0);
                             }
                         }
@@ -2829,15 +2829,16 @@ fn prefetch_corr_rows(info: &SearchInfo, board: &Board, ply: usize) {
 /// Raw static eval for the node at `ply`: the parent's handed-down value when it
 /// is for this exact position (see `SearchInfo::eval_hint`), else a fresh eval.
 fn raw_eval_for_node(info: &mut SearchInfo, board: &Board, ply: usize) -> i32 {
-    match info.eval_hint.get(ply) {
-        Some(&(key, ev)) if key == board.hash => ev,
+    match info.ply_state.get(ply) {
+        Some(st) if st.eval_hint_hash == board.hash => st.eval_hint_val,
         _ => info.eval(board),
     }
 }
 
 fn checkers_for_node(info: &SearchInfo, board: &Board, ply: usize) -> Bitboard {
-    match info.checkers_hint.get(ply) {
-        Some(&(key, chk)) if key == board.hash => {
+    match info.ply_state.get(ply) {
+        Some(st) if st.checkers_hint.0 == board.hash => {
+            let chk = st.checkers_hint.1;
             debug_assert_eq!(chk, board.checkers(), "stale checkers hint at ply {}", ply);
             chk
         }
@@ -2955,14 +2956,16 @@ fn update_correction_history(info: &mut SearchInfo, board: &Board, search_score:
     // (ply-1); update the ply-2 and ply-4 subtables. Reads moved_piece_stack
     // into locals before mutating cont_corr (disjoint but same-struct borrow).
     if ply >= 2 {
-        let cur_p = info.moved_piece_stack[ply - 1] as usize;
-        let cur_t = info.moved_to_stack[ply - 1] as usize;
-        if cur_p != 0 && cur_p < crate::movepicker::CONT_PLANES && cur_t < 64 {
+        let cur = info.ply_state[ply - 1];
+        let cur_p = cur.moved_piece as usize;
+        let cur_t = cur.moved_to as usize;
+        if cur_p < crate::movepicker::CONT_PLANES && cur_t < 64 {
             for off in [2usize, 4] {
                 if ply >= off {
-                    let pp = info.moved_piece_stack[ply - off] as usize;
-                    let pt = info.moved_to_stack[ply - off] as usize;
-                    if pp != 0 && pp < crate::movepicker::CONT_PLANES && pt < 64 {
+                    let prev = info.ply_state[ply - off];
+                    let pp = prev.moved_piece as usize;
+                    let pt = prev.moved_to as usize;
+                    if pp < crate::movepicker::CONT_PLANES && pt < 64 {
                         update_corr_entry(&info.corr.cont[pp][pt][cur_p][cur_t], scaled_err, cap_div);
                     }
                 }
@@ -3956,16 +3959,8 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     // History was just seeded from main in create_helper_info — do
     // NOT clear it here. Reset only per-search scratch state.
     info.stats = PruneStats::default();
-    info.static_evals = [0; MAX_PLY + 1];
-    info.checkers_hint = [(0, 0); MAX_PLY + 1];
-    info.eval_hint = [(0, 0); MAX_PLY + 1];
-    info.reductions = [0; MAX_PLY + 1];
-    info.excluded_move = [NO_MOVE; MAX_PLY + 1];
-    info.moved_piece_stack = [0; MAX_PLY + 1];
-    info.double_ext_count = [0; MAX_PLY + 1];
-    info.cutoff_count = [0; MAX_PLY + 4];
-    info.moved_to_stack = [0; MAX_PLY + 1];
-    info.pv_table = [[NO_MOVE; MAX_PLY + 1]; MAX_PLY + 1];
+    info.ply_state = [PlyState::EMPTY; MAX_PLY + 4];
+    info.pv_table.fill([NO_MOVE; MAX_PLY + 1]);
     info.pv_len = [0; MAX_PLY + 1];
     info.nodes = 0;
     info.last_flushed_nodes.set(0);
@@ -3996,17 +3991,20 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
         info.nnue_net.as_ref().is_some_and(|n| n.num_pawn_pair_features > 0)
         && !crate::threat_accum::refresh_mode()
         && crate::threat_accum::eager_generation();
+    let fuse_threats = info.threat_stack.active
+        && info.nnue_net.as_ref().is_some_and(|n| n.threat_fusion_ok())
+        && !crate::threat_accum::refresh_mode();
     if info.threat_stack.active {
         info.threat_stack.reset();
         if let Some(ref net) = info.nnue_net {
             // The root refresh has to know the net's auxiliary blocks.
-            // pp_features is otherwise only assigned inside ensure_computed(),
-            // which has not run yet on a fresh stack, so the first search after
-            // a net load would refresh the root without its pawn-pair rows and
-            // every node would then replay from that base.
+            // Under fused threats, ThreatStack::values is never read, so skip
+            // the root threat refresh and avoid allocating standalone buffers.
             info.threat_stack.pp_features = net.num_pawn_pair_features;
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            if !fuse_threats {
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            }
         }
     }
     // Fused PSQ+threat accumulator (NNUEAccumulator::set_threat_fusion):
@@ -4014,8 +4012,7 @@ pub(crate) fn search_helper(board: &mut Board, info: &mut SearchInfo, _limits: &
     // deltas that refresh mode stops generating. A mode change invalidates the
     // stack, so rebuild the root here.
     if let (Some(net), Some(acc)) = (&info.nnue_net, &mut info.nnue_acc) {
-        acc.set_threat_fusion(info.threat_stack.active && net.threat_fusion_ok()
-            && !crate::threat_accum::refresh_mode());
+        acc.set_threat_fusion(fuse_threats);
         acc.materialize(net, board);
     }
 
@@ -4257,17 +4254,20 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         && crate::threat_accum::eager_generation();
 
     // Initialize root position threat accumulator
+    let fuse_threats = info.threat_stack.active
+        && info.nnue_net.as_ref().is_some_and(|n| n.threat_fusion_ok())
+        && !crate::threat_accum::refresh_mode();
     if info.threat_stack.active {
         info.threat_stack.reset();
         if let Some(ref net) = info.nnue_net {
             // The root refresh has to know the net's auxiliary blocks.
-            // pp_features is otherwise only assigned inside ensure_computed(),
-            // which has not run yet on a fresh stack, so the first search after
-            // a net load would refresh the root without its pawn-pair rows and
-            // every node would then replay from that base.
+            // Under fused threats, ThreatStack::values is never read, so skip
+            // the root threat refresh and avoid allocating standalone buffers.
             info.threat_stack.pp_features = net.num_pawn_pair_features;
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
-            info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            if !fuse_threats {
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, WHITE);
+                info.threat_stack.refresh(&net.threat_weights, net.num_threat_features, board, BLACK);
+            }
         }
     }
     // Fused PSQ+threat accumulator (NNUEAccumulator::set_threat_fusion):
@@ -4275,8 +4275,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
     // deltas that refresh mode stops generating. A mode change invalidates the
     // stack, so rebuild the root here.
     if let (Some(net), Some(acc)) = (&info.nnue_net, &mut info.nnue_acc) {
-        acc.set_threat_fusion(info.threat_stack.active && net.threat_fusion_ok()
-            && !crate::threat_accum::refresh_mode());
+        acc.set_threat_fusion(fuse_threats);
         acc.materialize(net, board);
     }
 
@@ -4341,10 +4340,8 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
             }
         }
     }
-    // Clear static evals, excluded moves, depth tracking
-    info.static_evals = [0; MAX_PLY + 1];
-    info.checkers_hint = [(0, 0); MAX_PLY + 1];
-    info.eval_hint = [(0, 0); MAX_PLY + 1];
+    // Clear per-ply state, depth tracking
+    info.ply_state = [PlyState::EMPTY; MAX_PLY + 4];
     info.depth_nodes = [0; MAX_PLY + 1];
     info.completed_depth = 0;
     // Reset the shared instant-reply gate inputs for THIS search. The UCI
@@ -4365,13 +4362,7 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
         info.ph_fl_active.store(false, std::sync::atomic::Ordering::Relaxed);
     }
     info.ph_fl_extensions = 0;
-    info.reductions = [0; MAX_PLY + 1];
-    info.excluded_move = [NO_MOVE; MAX_PLY + 1];
-    info.moved_piece_stack = [0; MAX_PLY + 1];
-    info.double_ext_count = [0; MAX_PLY + 1];
-    info.cutoff_count = [0; MAX_PLY + 4];
-    info.moved_to_stack = [0; MAX_PLY + 1];
-    info.pv_table = [[NO_MOVE; MAX_PLY + 1]; MAX_PLY + 1];
+    info.pv_table.fill([NO_MOVE; MAX_PLY + 1]);
     info.pv_len = [0; MAX_PLY + 1];
     info.root_prev_best = NO_MOVE;
     // Clear TM state
@@ -5168,9 +5159,9 @@ pub fn search(board: &mut Board, info: &mut SearchInfo, limits: &SearchLimits) -
             let mut saved_pv: [Move; MAX_PLY + 1] = [NO_MOVE; MAX_PLY + 1];
             for i in 0..saved_pv_len { saved_pv[i] = info.pv_table[0][i]; }
 
-            info.excluded_move[0] = best_move;
+            info.ply_state[0].excluded_move = best_move;
             let value = negamax(board, info, r_beta - 1, r_beta, r_depth, 0, false);
-            info.excluded_move[0] = NO_MOVE;
+            info.ply_state[0].excluded_move = NO_MOVE;
 
             // Restore PV state regardless of stop flag (the saved PV is the
             // current iteration's completed result).
@@ -5740,7 +5731,7 @@ fn negamax(
     // pre-move-loop child call reads "no prior reduction", not a sibling's
     // stale LMR value from an earlier visit to this ply.
     if ply_u <= MAX_PLY {
-        info.reductions[ply_u] = 0;
+        info.ply_state[ply_u].reduction = 0;
     }
 
     // Mate distance pruning — applies to all nodes (standard form)
@@ -5800,7 +5791,7 @@ fn negamax(
     // with concrete tablebase provenance; a blanket loss-window guard was too
     // broad in testing.
     let mut tb_loss_rfp_guard = false;
-    if ply > 0 && info.excluded_move[ply_u] == NO_MOVE {
+    if ply > 0 && info.ply_state[ply_u].excluded_move == NO_MOVE {
         if let Some(ref tb) = info.syzygy {
             // SF SyzygyProbeDepth gate: at the maximum loaded piece count,
             // only probe when depth >= tb_probe_depth — the depth<gate
@@ -5918,14 +5909,14 @@ fn negamax(
     // a false PV context for their fail-low stores (Zeus, tb-state audit
     // 2026-09-12). The marker belongs to the outer node; the excluded search
     // reads it and leaves it alone.
-    if info.excluded_move[ply_u] == NO_MOVE {
-        info.tt_pv_stack[ply_u] = tt_pv;
+    if info.ply_state[ply_u].excluded_move == NO_MOVE {
+        info.ply_state[ply_u].tt_pv = tt_pv;
     }
 
     if tt_hit {
         tt_move = tt_entry.best_move;
 
-        if info.excluded_move[ply_u] == NO_MOVE && ply > 0 {
+        if info.ply_state[ply_u].excluded_move == NO_MOVE && ply > 0 {
             let tt_depth = tt_entry.depth;
             // 50mr mate/TB downgrade now happens inside score_from_tt
             // (SF value_from_tt placement), so every consumer
@@ -5999,19 +5990,17 @@ fn negamax(
                         info.stats.tt_cross_gen_cutoffs += 1;
                     }
                     // Defence-in-depth: validate tt_move is fully legal before
-                    // stuffing it into pv_table. This is a path that *could*
-                    // plant an illegal move (hash collision, torn write
-                    // surviving the XOR check) — empirically it never fires,
-                    // but the cost is O(1) and the failure mode is an illegal
-                    // PV move and a forfeited game.
-                    if tt_move != NO_MOVE && ply_u <= MAX_PLY
+                    // stuffing it into pv_table. Only a PV node (collapsed to
+                    // zero-window by mate-distance pruning) has a caller that
+                    // will read pv_table[ply_u]; skip the validation and PV
+                    // write on ordinary non-PV cutoffs (`pv_len[ply_u]` is
+                    // already 0 from node entry).
+                    if is_pv && tt_move != NO_MOVE && ply_u <= MAX_PLY
                         && crate::movepicker::is_pseudo_legal(board, tt_move)
                         && board.is_legal(tt_move, board.pinned(), board.checkers())
                     {
                         info.pv_table[ply_u][0] = tt_move;
                         info.pv_len[ply_u] = 1;
-                    } else if ply_u <= MAX_PLY {
-                        info.pv_len[ply_u] = 0;
                     }
                     // TT cutoff cont-hist malus: penalize opponent's last quiet move
                     // in context of our move before that (Alexandria pattern).
@@ -6030,12 +6019,12 @@ fn negamax(
                         if opp_undo.mv != NO_MOVE && opp_undo.captured == NO_PIECE_TYPE
                             && our_undo.mv != NO_MOVE
                         {
-                            let opp_gp = info.moved_piece_stack[ply_u - 1] as usize;
-                            let our_gp = info.moved_piece_stack[ply_u - 2] as usize;
-                            let opp_to = info.moved_to_stack[ply_u - 1] as usize;
-                            let our_to = info.moved_to_stack[ply_u - 2] as usize;
-                            if opp_gp > 0 && opp_gp < crate::movepicker::CONT_PLANES
-                                && our_gp > 0 && our_gp < crate::movepicker::CONT_PLANES
+                            let opp_gp = info.ply_state[ply_u - 1].moved_piece as usize;
+                            let our_gp = info.ply_state[ply_u - 2].moved_piece as usize;
+                            let opp_to = info.ply_state[ply_u - 1].moved_to as usize;
+                            let our_to = info.ply_state[ply_u - 2].moved_to as usize;
+                            if opp_gp < crate::movepicker::CONT_PLANES
+                                && our_gp < crate::movepicker::CONT_PLANES
                                 && opp_to < 64 && our_to < 64
                             {
                                 let malus = -((155 * depth).min(385));
@@ -6045,103 +6034,6 @@ fn negamax(
                                 );
                             }
                         }
-                    }
-                    return tt_score;
-                }
-
-                // Fall through: use TT bounds to narrow alpha/beta window at non-PV nodes.
-                // Gated on halfmove_ok for the same reason the returns below are:
-                // near the 50-move cliff the stored tt_score is untrustworthy. At a
-                // zero-window node this narrowing can only ever fully collapse the window
-                // (tt_score > alpha implies tt_score >= beta), and the collapse-return
-                // below IS halfmove-gated — so without this gate, past the halfmove
-                // threshold the node falls through with an inverted window
-                // (alpha >= beta) and searches + TT-stores a degenerate full-depth
-                // bound.
-                if halfmove_ok && !child_disagrees {
-                    match tt_entry.flag {
-                        TT_FLAG_LOWER => {
-                            // At a zero window, raising alpha to a lower bound
-                            // above it collapses the window, i.e. it IS a
-                            // fail-high cutoff. Apply the same node-type rule as
-                            // the direct cutoff above (`cut_node ||
-                            // !score_above_beta`): at an expected all-node a
-                            // fail-high entry must not cut, so it must not
-                            // narrow its way into one either.
-                            if beta - alpha_orig == 1 && tt_score > alpha && cut_node {
-                                alpha = tt_score;
-                            }
-                        }
-                        TT_FLAG_UPPER => {
-                            if beta - alpha_orig == 1 && tt_score < beta {
-                                beta = tt_score;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                if alpha >= beta && halfmove_ok {
-                    if tt_move != NO_MOVE {
-                        info.stats.tt_cutoffs += 1;
-                        if tt_cross_gen {
-                            info.stats.tt_cross_gen_cutoffs += 1;
-                        }
-                        // Defence-in-depth: validate tt_move (see note at first cutoff site).
-                        if ply_u <= MAX_PLY
-                            && crate::movepicker::is_pseudo_legal(board, tt_move)
-                            && board.is_legal(tt_move, board.pinned(), board.checkers())
-                        {
-                            info.pv_table[ply_u][0] = tt_move;
-                            info.pv_len[ply_u] = 1;
-                        } else if ply_u <= MAX_PLY {
-                            info.pv_len[ply_u] = 0;
-                        }
-
-                        // History bonus for TT cutoff: reinforce move ordering.
-                        // Promotions count as NOISY here. Classifying non-capture
-                        // promotions as quiet (asymmetric with tt_move_noisy)
-                        // makes promo cutoffs write main-history bonuses into
-                        // from/to cells that genuine quiets then read.
-                        // Promos are ordered in the capture stage (MVV promo bonus
-                        // + capt-hist empty slot), so the capture branch below is
-                        // the one the read side actually consults.
-                        let tt_piece = board.piece_at(move_from(tt_move));
-                        let tt_is_cap = board.is_capture(tt_move)
-                            || is_promotion(tt_move);
-                        if !tt_is_cap && tt_piece != NO_PIECE {
-                            let bonus = history_bonus(depth);
-                            let tt_enemy_attacks = board.attacks_by_color(flip_color(board.side_to_move));
-                            History::update_history(
-                                info.history.main_entry(move_from(tt_move), move_to(tt_move), tt_enemy_attacks),
-                                bonus,
-                            );
-                        } else if tt_is_cap && tt_piece != NO_PIECE {
-                            let bonus = capture_history_bonus(depth);
-                            let cpt_pt = board.captured_piece_type(tt_move);
-                            let ct = if move_flags(tt_move) == FLAG_EN_PASSANT {
-                                captured_type(PAWN)
-                            } else if cpt_pt != NO_PIECE_TYPE {
-                                captured_type(cpt_pt)
-                            } else {
-                                0 // empty
-                            };
-                            History::update_cont_history(
-                                &mut info.history.capture[go_piece(tt_piece)][move_to(tt_move) as usize][ct],
-                                bonus,
-                            );
-                        }
-                    } else if ply_u <= MAX_PLY {
-                        info.pv_len[ply_u] = 0;
-                    }
-                    // TT score dampening: at non-PV nodes with non-mate lower-bound cutoffs,
-                    // blend the TT score toward beta to prevent score inflation
-                    if beta - alpha_orig == 1
-                        && tt_entry.flag == TT_FLAG_LOWER
-                        && !is_decisive(tt_score)
-                    {
-                        let w10 = tp(&TT_DAMP_TT_WEIGHT_10X);
-                        return (w10 * tt_score + 10 * beta) / (w10 + 10);
                     }
                     return tt_score;
                 }
@@ -6238,38 +6130,29 @@ fn negamax(
         // Apply correction history to the halfmove-scaled value
         static_eval = if FEAT_CORRECTION.load(Ordering::Relaxed) { corrected_eval(info, board, scaled_eval, ply_u) } else { scaled_eval };
         if ply_u < MAX_PLY {
-            info.static_evals[ply_u] = static_eval;
+            info.ply_state[ply_u].static_eval = static_eval;
         }
-        // Improving: our eval is better than 2 plies ago.
-        //
-        // When ply-2 was in-check, static_evals[ply-2] is -INFINITY (see the
-        // else branch below), so a naive `static_eval > static_evals[ply-2]`
-        // trivialises to true and improving fires on every post-check
-        // comeback, inflating RFP/LMP/futility/LMR. Fall back to ply-4 when
-        // ply-2 is unavailable (as SF does), and skip entirely when neither
-        // ply is usable.
         if ply >= 2 && ply_u >= 2 {
-            let prev2 = info.static_evals[ply_u - 2];
+            let prev2 = info.ply_state[ply_u - 2].static_eval;
             if prev2 > -INFINITY + 1 {
                 improving = static_eval > prev2;
             } else if ply_u >= 4 {
-                let prev4 = info.static_evals[ply_u - 4];
+                let prev4 = info.ply_state[ply_u - 4].static_eval;
                 if prev4 > -INFINITY + 1 {
                     improving = static_eval > prev4;
                 }
-                // else: leave improving=false (no usable baseline).
             }
         }
     } else {
         if ply_u < MAX_PLY {
-            info.static_evals[ply_u] = -INFINITY;
+            info.ply_state[ply_u].static_eval = -INFINITY;
         }
     }
 
     // Clear the grandchild cutoff counter so the `cutoff_count[ply+1]`
     // read in LMR reflects only fail-highs under THIS node's subtree
     // (grandchild cutoff-counter reset, technique from SF).
-    info.cutoff_count[ply_u + 2] = 0;
+    info.ply_state[ply_u + 2].cutoff_count = 0;
 
     // Detect if TT move is noisy. Captures, EP, AND promotions
     // (including non-capture promotions — they create a queen, so they are
@@ -6291,16 +6174,16 @@ fn negamax(
     // think the position is quiet, reduce depth further.
     // Gate on prior_reduction: require the parent to have been cut by at
     // least 2 plies, so a marginal 1-ply reduction cannot license a second one.
-    let prior_reduction = if ply_u >= 1 { info.reductions[ply_u - 1] } else { 0 };
+    let prior_reduction = if ply_u >= 1 { info.ply_state[ply_u - 1].reduction } else { 0 };
     if !in_check && ply >= 1 && depth >= tp10(&HINDSIGHT_MIN_DEPTH_10X) && ply_u >= 1
         && prior_reduction >= 2
-        && info.static_evals[ply_u - 1] > -(MATE_IN_MAX_PLY)
+        && info.ply_state[ply_u - 1].static_eval > -(MATE_IN_MAX_PLY)
         && static_eval > -INFINITY
         && FEAT_HINDSIGHT.load(Ordering::Relaxed)
     {
         // Both sides optimistic about their position (eval_sum > threshold)
         // correlates with quiet positions where reduction is safe.
-        let eval_sum = info.static_evals[ply_u - 1] + static_eval;
+        let eval_sum = info.ply_state[ply_u - 1].static_eval + static_eval;
         if eval_sum > tp(&HINDSIGHT_THRESH) {
             depth -= 1;
         }
@@ -6315,11 +6198,11 @@ fn negamax(
     if !in_check && ply >= 1 && ply_u >= 1
         && !is_pv
         && prior_reduction >= 2
-        && info.static_evals[ply_u - 1] > -(MATE_IN_MAX_PLY)
+        && info.ply_state[ply_u - 1].static_eval > -(MATE_IN_MAX_PLY)
         && static_eval > -INFINITY
         && FEAT_HINDSIGHT.load(Ordering::Relaxed)
     {
-        let eval_sum = info.static_evals[ply_u - 1] + static_eval;
+        let eval_sum = info.ply_state[ply_u - 1].static_eval + static_eval;
         if eval_sum <= 0 {
             depth += 1;
         }
@@ -6356,7 +6239,7 @@ fn negamax(
             && FEAT_RAZOR.load(Ordering::Relaxed)
             && depth <= tp10(&RAZOR_DEPTH_10X)
             && alpha.abs() < tp(&RAZOR_ALPHA_MAX)
-            && info.excluded_move[ply_u] == NO_MOVE
+            && info.ply_state[ply_u].excluded_move == NO_MOVE
             && static_eval + tp(&RAZOR_MULT) * depth <= alpha
         {
             info.stats.razor_attempts += 1;
@@ -6380,7 +6263,7 @@ fn negamax(
             && !is_promotion(tt_move);
         // TB/mate guard: every peer skips RFP when eval is near mate/TB range.
         // Without this, RFP could cut a node where NNUE sees forced mate. (RFP audit RFP-3)
-        if depth <= tp(&RFP_DEPTH) && ply > 0 && !tt_pv && !tt_move_is_quiet && info.excluded_move[ply_u] == NO_MOVE && FEAT_RFP.load(Ordering::Relaxed)
+        if depth <= tp(&RFP_DEPTH) && ply > 0 && !tt_pv && !tt_move_is_quiet && info.ply_state[ply_u].excluded_move == NO_MOVE && FEAT_RFP.load(Ordering::Relaxed)
             && static_eval.abs() < MATE_SCORE - 200 {
             let mut margin = if improving { depth * tp(&RFP_MARGIN_IMP) } else { depth * tp(&RFP_MARGIN_NOIMP) };
             // Root-depth-aware relaxation: + depth*(root_depth-thresh)+ *coef/100.
@@ -6455,8 +6338,8 @@ fn negamax(
                     if let Some(acc) = &mut info.nnue_acc { acc.push(DirtyPiece::null_move()); }
                     if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
                     if ply_u <= MAX_PLY {
-                        info.moved_piece_stack[ply_u] = 0;
-                        info.moved_to_stack[ply_u] = 0;
+                        info.ply_state[ply_u].moved_piece = NO_PIECE;
+                        info.ply_state[ply_u].moved_to = 0;
                     }
                     let null_score = -negamax(board, info, -beta, -beta + 1, depth - r, ply + 1, !cut_node);
                     if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
@@ -6505,7 +6388,7 @@ fn negamax(
         && !prev_was_null  // Prevent consecutive null moves
         && ply >= info.nmp_min_ply  // Ply barrier: verification subtree cannot re-trigger NMP (audit B1)
         && beta.abs() < MATE_IN_MAX_PLY  // Skip NMP for mate/TB scores
-        && info.excluded_move[ply_u] == NO_MOVE  // Skip NMP during SE verification
+        && info.ply_state[ply_u].excluded_move == NO_MOVE  // Skip NMP during SE verification
         && FEAT_NMP.load(Ordering::Relaxed)
     {
         info.stats.nmp_attempts += 1;
@@ -6539,8 +6422,8 @@ fn negamax(
         // cont-hist and LMR-history adjustment with
         // unrelated data. Stockfish sets the null sentinel similarly.
         if ply_u <= MAX_PLY {
-            info.moved_piece_stack[ply_u] = 0;
-            info.moved_to_stack[ply_u] = 0;
+            info.ply_state[ply_u].moved_piece = NO_PIECE;
+            info.ply_state[ply_u].moved_to = 0;
         }
         let null_score = -negamax(board, info, -beta, -beta + 1, depth - r, ply + 1, !cut_node);
         if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
@@ -6655,7 +6538,7 @@ fn negamax(
     };
     if !in_check && ply > 0 && !is_pv && depth >= probcut_min_depth
         && beta.abs() < MATE_IN_MAX_PLY  // skip for mate/TB scores
-        && info.excluded_move[ply_u] == NO_MOVE  // skip during SE verification
+        && info.ply_state[ply_u].excluded_move == NO_MOVE  // skip during SE verification
         && !probcut_tt_noshot  // TT says no chance
         && king_zone_pressure < tp10(&PROBCUT_KING_ZONE_MAX_10X)  // A3: skip in high-threat positions
         && FEAT_PROBCUT.load(Ordering::Relaxed)
@@ -6705,6 +6588,7 @@ fn negamax(
                 build_dirty_piece(mv, board.side_to_move, pc_moved_pt, pc_captured_pt, &board.castle_rooks, net)
             } else { DirtyPiece::recompute() };
 
+            info.tt.prefetch(board.key_after(mv));
             if let Some(acc) = &mut info.nnue_acc { acc.push(pc_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
             if !board.make_move(mv) {
@@ -6715,7 +6599,6 @@ fn negamax(
                     if info.threat_stack.active {
                         info.threat_stack.absorb_deltas(board);
                     }
-            info.tt.prefetch(board.hash);
 
             // Record this move on the cont-hist context stack before recursing.
             // ProbCut was the only recursion site that skipped this; without it
@@ -6724,8 +6607,8 @@ fn negamax(
             // Overwritten by the main move loop's own write, so no restore
             // needed. Mirrors the main loop (piece_at(from) -> go_piece).
             if pc_moved_piece != NO_PIECE && ply_u <= MAX_PLY {
-                info.moved_piece_stack[ply_u] = go_piece(pc_moved_piece) as u8;
-                info.moved_to_stack[ply_u] = move_to(mv);
+                info.ply_state[ply_u].moved_piece = go_piece(pc_moved_piece) as u8;
+                info.ply_state[ply_u].moved_to = move_to(mv);
             }
 
             // Cheap qsearch verification before expensive negamax (Stockfish pattern)
@@ -6779,16 +6662,16 @@ fn negamax(
 
     // Continuation history lookup from search stack.
     let safe_ply = ply_u.min(MAX_PLY - 1);
-    let mut prev_piece_for_cont: usize = 0; // go_piece index (1-12), 0 = none
+    let mut prev_piece_for_cont: usize = NO_PIECE as usize;
     let mut prev_to_for_cont: u8 = 0;
-    let mut prev2_piece_for_cont: usize = 0; // ply-2 (grandparent move)
+    let mut prev2_piece_for_cont: usize = NO_PIECE as usize;
     let mut prev2_to_for_cont: u8 = 0;
 
     // Ply-1: parent's move (for continuation history)
     if ply_u >= 1 {
-        let gp = info.moved_piece_stack[ply_u - 1] as usize;
-        let to_sq = info.moved_to_stack[ply_u - 1];
-        if gp != 0 {
+        let gp = info.ply_state[ply_u - 1].moved_piece as usize;
+        let to_sq = info.ply_state[ply_u - 1].moved_to;
+        if gp < crate::movepicker::CONT_PLANES {
             prev_piece_for_cont = gp;
             prev_to_for_cont = to_sq;
         }
@@ -6796,9 +6679,9 @@ fn negamax(
 
     // Ply-2: grandparent's move (correct — uses stack, not stale board.piece_at)
     if ply_u >= 2 {
-        let gp2 = info.moved_piece_stack[ply_u - 2] as usize;
-        let to_sq2 = info.moved_to_stack[ply_u - 2];
-        if gp2 != 0 {
+        let gp2 = info.ply_state[ply_u - 2].moved_piece as usize;
+        let to_sq2 = info.ply_state[ply_u - 2].moved_to;
+        if gp2 < crate::movepicker::CONT_PLANES {
             prev2_piece_for_cont = gp2;
             prev2_to_for_cont = to_sq2;
         }
@@ -6813,24 +6696,19 @@ fn negamax(
     } else {
         NO_MOVE
     };
-    let pawn_hist_ref = Some(&info.pawn_hist[ph_idx] as &[[i16; 64]; 13]);
-    // At the root, search this thread's own best move from its last completed
-    // iteration first. Under Lazy SMP the shared TT's root entry may have been
-    // written by another thread; ordering this thread's root by it would make
-    // the thread re-search someone else's choice first. Ordering only — every
-    // other use of tt_move above (cutoffs, extensions, reductions) is unchanged.
+    let pawn_hist_ref = Some(&info.pawn_hist[ph_idx] as &[[i16; 64]; crate::movepicker::CONT_PLANES]);
     let order_move = if ply == 0
         && info.root_prev_best != NO_MOVE
-        && info.excluded_move[ply_u] == NO_MOVE
+        && info.ply_state[ply_u].excluded_move == NO_MOVE
     {
         info.root_prev_best
     } else {
         tt_move
     };
     let mut picker = if in_check {
-        MovePicker::new_evasion(order_move, safe_ply, checkers, pinned, &info.history, &info.cont, prev_move, pawn_hist_ref, enemy_attacks, &info.moved_piece_stack, &info.moved_to_stack)
+        MovePicker::new_evasion(order_move, safe_ply, checkers, pinned, &info.history, &info.cont, prev_move, pawn_hist_ref, enemy_attacks, &info.ply_state)
     } else {
-        MovePicker::new(board, order_move, safe_ply, checkers, pinned, &info.history, &info.cont, prev_move, pawn_hist_ref, enemy_attacks, &info.moved_piece_stack, &info.moved_to_stack)
+        MovePicker::new(board, order_move, safe_ply, checkers, pinned, &info.history, &info.cont, prev_move, pawn_hist_ref, enemy_attacks, &info.ply_state)
     };
     picker.threat_sq = threat_sq;
 
@@ -6905,7 +6783,7 @@ fn negamax(
         if mv == NO_MOVE { break; }
 
         // Skip excluded move (singular extension verification search)
-        if mv == info.excluded_move[ply_u] {
+        if mv == info.ply_state[ply_u].excluded_move {
             continue;
         }
 
@@ -7078,7 +6956,7 @@ fn negamax(
             // extension either. Mechanically safe:
             // the SE path reads no static_eval (-INFINITY in check); the
             // correction_value margin input is position-keyed.
-            && info.excluded_move[ply_u] == NO_MOVE
+            && info.ply_state[ply_u].excluded_move == NO_MOVE
             && tt_hit
             && tt_entry.flag != TT_FLAG_UPPER
             && tt_entry.depth >= depth - tp(&SE_TT_DEPTH_SLACK)
@@ -7096,9 +6974,9 @@ fn negamax(
 let singular_beta = tt_score_local - depth;
                 let singular_depth = (depth - 1) / 2;
 
-                info.excluded_move[ply_u] = tt_move;
+                info.ply_state[ply_u].excluded_move = tt_move;
                 let singular_score = negamax(board, info, singular_beta - 1, singular_beta, singular_depth, ply, false);
-                info.excluded_move[ply_u] = NO_MOVE;
+                info.ply_state[ply_u].excluded_move = NO_MOVE;
 
                 if info.stop.load(Ordering::Relaxed) {
                     return 0;
@@ -7163,7 +7041,7 @@ let singular_beta = tt_score_local - depth;
 
                     singular_extension = 1;
                     info.stats.singular_ext += 1;
-                    if info.double_ext_count[ply_u] < tp(&DEXT_CAP) {
+                    if info.ply_state[ply_u].double_ext_count < tp(&DEXT_CAP) {
                         let de = (singular_score < singular_beta - dext_margin) as i32;
                         singular_extension += de;
                         if de > 0 { info.stats.double_ext += 1; }
@@ -7201,8 +7079,8 @@ let singular_beta = tt_score_local - depth;
 
         // Record on search stack for correct ply-2+ cont hist lookups
         if moved_piece != NO_PIECE && ply_u <= MAX_PLY {
-            info.moved_piece_stack[ply_u] = go_piece(moved_piece) as u8;
-            info.moved_to_stack[ply_u] = to;
+            info.ply_state[ply_u].moved_piece = go_piece(moved_piece) as u8;
+            info.ply_state[ply_u].moved_to = to;
         }
         let captured_pt = if is_cap {
             board.captured_piece_type(mv)
@@ -7277,7 +7155,7 @@ let singular_beta = tt_score_local - depth;
         let child_checkers = board.checkers();
         let gives_check = child_checkers != 0;
         if ply_u + 1 <= MAX_PLY {
-            info.checkers_hint[ply_u + 1] = (board.hash, child_checkers);
+            info.ply_state[ply_u + 1].checkers_hint = (board.hash, child_checkers);
         }
 
         let extension = 0;
@@ -7313,7 +7191,7 @@ let singular_beta = tt_score_local - depth;
 
         // Propagate double extension counter to child
         if ply_u < MAX_PLY {
-            info.double_ext_count[ply_u + 1] = info.double_ext_count[ply_u]
+            info.ply_state[ply_u + 1].double_ext_count = info.ply_state[ply_u].double_ext_count
                 + if singular_extension >= 2 { 1 } else { 0 };
         }
 
@@ -7464,7 +7342,7 @@ let singular_beta = tt_score_local - depth;
                 // cutoff_count: the child ply keeps failing high under
                 // this node — refutations come easy down there, so late moves
                 // need less depth to refute. SF consensus term.
-                if info.cutoff_count[ply_u + 1] > 2 {
+                if info.ply_state[ply_u + 1].cutoff_count > 2 {
                     reduction += tp(&LMR_CUTOFF_CNT_CENTI);
                     if !is_pv && !cut_node {
                         reduction += tp(&LMR_CUTOFF_ALLNODE_CENTI);
@@ -7480,17 +7358,12 @@ let singular_beta = tt_score_local - depth;
                 let mut hist_score = info.history.main_score(from, to, enemy_attacks) * 2;
                 if moved_piece != NO_PIECE {
                     let gp = go_piece(moved_piece);
-                    if prev_piece_for_cont != 0 {
+                    if prev_piece_for_cont < crate::movepicker::CONT_PLANES {
                         hist_score += info.cont.t[prev_piece_for_cont][prev_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
                     }
-                    if prev2_piece_for_cont != 0 {
+                    if prev2_piece_for_cont < crate::movepicker::CONT_PLANES {
                         hist_score += info.cont.t[prev2_piece_for_cont][prev2_to_for_cont as usize][gp][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32 / 2;
                     }
-                    // Pawn history: pawn-structure-aware move quality (SF/Alexandria pattern).
-                    // Uses the node-level ph_idx (parent pawn hash) — this code runs
-                    // post-make_move, and board.pawn_hash here is the CHILD hash, which
-                    // for pawn moves reads an unrelated bucket (a write/read
-                    // mismatch).
                     hist_score += info.pawn_hist[ph_idx][gp][to as usize] as i32;
                 }
                 // CONTINUOUS: sub-ply history adjustment (a +8000 history at
@@ -7527,7 +7400,8 @@ let singular_beta = tt_score_local - depth;
                         child_tt.static_eval
                     } else {
                         let ev = info.eval(board);
-                        info.eval_hint[ply_u + 1] = (board.hash, ev);
+                        info.ply_state[ply_u + 1].eval_hint_hash = board.hash;
+                        info.ply_state[ply_u + 1].eval_hint_val = ev;
                         ev
                     };
                     let child_scaled = apply_halfmove_scale(child_raw, board.halfmove);
@@ -7639,7 +7513,7 @@ let singular_beta = tt_score_local - depth;
                     // cutoff_count — applied before the
                     // quiet/noisy split, so captures get it too. Same
                     // tunables as the quiet block.
-                    if info.cutoff_count[ply_u + 1] > 2 {
+                    if info.ply_state[ply_u + 1].cutoff_count > 2 {
                         reduction += tp(&LMR_CUTOFF_CNT_CENTI);
                         if !is_pv && !cut_node {
                             reduction += tp(&LMR_CUTOFF_ALLNODE_CENTI);
@@ -7681,7 +7555,7 @@ let singular_beta = tt_score_local - depth;
 
         // Store reduction for child's hindsight gating
         // Hindsight slot stays non-negative (its readers compare to 0/2/3).
-        info.reductions[ply_u] = reduction.max(0);
+        info.ply_state[ply_u].reduction = reduction.max(0);
 
         // Track nodes per root move for node-based time management
         let nodes_before = if ply == 0 { info.nodes } else { 0 };
@@ -7702,7 +7576,7 @@ let singular_beta = tt_score_local - depth;
             // re-searches don't read a stale prior_reduction and mis-fire
             // hindsight reduce/extend (SF and Stormphrax both zero their
             // reduction slot after the reduced search).
-            info.reductions[ply_u] = 0;
+            info.ply_state[ply_u].reduction = 0;
 
             if lmr_score > alpha { info.stats.ts_lmr_failhigh += 1; }
             if lmr_score > alpha && !info.stop.load(Ordering::Relaxed) {
@@ -7758,9 +7632,9 @@ let singular_beta = tt_score_local - depth;
                         let ch_offsets = [1usize, 2, 4, 6];
                         for &off in &ch_offsets {
                             if ply_u >= off {
-                                let prior_piece = info.moved_piece_stack[ply_u - off] as usize;
-                                let prior_to = info.moved_to_stack[ply_u - off] as usize;
-                                if prior_piece > 0 && prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
+                                let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
+                                let prior_to = info.ply_state[ply_u - off].moved_to as usize;
+                                if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
                                     // Uniform bonus across offsets {1,2,4,6},
                                     // as Berserk/Alexandria/Stormphrax do —
                                     // NOT a [bonus, b/2, b/2, b/2] taper.
@@ -7831,20 +7705,20 @@ let singular_beta = tt_score_local - depth;
                 alpha = score;
                 alpha_raise_count += 1;
 
-                // Update triangular PV table
-                if ply_u <= MAX_PLY {
+                // Update triangular PV table (PV nodes only; matches qs_update_pv)
+                if is_pv && ply_u <= MAX_PLY {
                     info.pv_table[ply_u][0] = mv;
                     let child_len = if ply_u < MAX_PLY { info.pv_len[ply_u + 1] } else { 0 };
                     let copy_len = child_len.min(MAX_PLY - ply_u);
                     for i in 0..copy_len {
                         info.pv_table[ply_u][1 + i] = info.pv_table[ply_u + 1][i];
                     }
-                    info.pv_len[ply_u] = 1 + child_len;
+                    info.pv_len[ply_u] = 1 + copy_len;
                 }
 
                 if alpha >= beta {
                     info.stats.beta_cutoffs += 1;
-                    info.cutoff_count[ply_u] += 1;
+                    info.ply_state[ply_u].cutoff_count += 1;
                     if move_count == 1 { info.stats.first_move_cutoffs += 1; }
                     info.stats.cuts_by_depth[ts_bucket] += 1;
                     if move_count == 1 { info.stats.first_cuts_by_depth[ts_bucket] += 1; }
@@ -7919,9 +7793,9 @@ let singular_beta = tt_score_local - depth;
                             let ch_offsets = [1usize, 2, 4, 6];
                             for &off in ch_offsets.iter() {
                                 if ply_u >= off {
-                                    let prior_piece = info.moved_piece_stack[ply_u - off] as usize;
-                                    let prior_to = info.moved_to_stack[ply_u - off] as usize;
-                                    if prior_piece > 0 && prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
+                                    let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
+                                    let prior_to = info.ply_state[ply_u - off].moved_to as usize;
+                                    if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
                                         // B1: uniform bonus (see LMR nudge site above).
                                         let ch_bonus = bonus;
                                         let cur_cont = info.cont.t[prior_piece][prior_to][gp_mv][to as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
@@ -7966,9 +7840,9 @@ let singular_beta = tt_score_local - depth;
                                     let ch_offsets = [1usize, 2, 4, 6];
                                     for &off in ch_offsets.iter() {
                                         if ply_u >= off {
-                                            let prior_piece = info.moved_piece_stack[ply_u - off] as usize;
-                                            let prior_to = info.moved_to_stack[ply_u - off] as usize;
-                                            if prior_piece > 0 && prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
+                                            let prior_piece = info.ply_state[ply_u - off].moved_piece as usize;
+                                            let prior_to = info.ply_state[ply_u - off].moved_to as usize;
+                                            if prior_piece < crate::movepicker::CONT_PLANES && prior_to < 64 {
                                                 // B1: uniform penalty (see bonus site above).
                                                 let ch_pen = -malus;
                                                 let cur_cont = info.cont.t[prior_piece][prior_to][gp_q][qt as usize].load(std::sync::atomic::Ordering::Relaxed) as i32;
@@ -8068,7 +7942,7 @@ let singular_beta = tt_score_local - depth;
     info.stats.width_cnt_by_depth[ts_bucket] += 1;
 
     if move_count == 0 {
-        if info.excluded_move[ply_u] != NO_MOVE {
+        if info.ply_state[ply_u].excluded_move != NO_MOVE {
             // Singular verification: no alternative found, return alpha
             return alpha;
         }
@@ -8104,7 +7978,7 @@ let singular_beta = tt_score_local - depth;
     // Also skip if search was stopped — partial results corrupt the TT.
     // Child nodes that completed before stop are individually valid but
     // the parent's best_score is based on an incomplete move list.
-    if info.excluded_move[ply_u] == NO_MOVE && !info.stop.load(Ordering::Relaxed) {
+    if info.ply_state[ply_u].excluded_move == NO_MOVE && !info.stop.load(Ordering::Relaxed) {
         let flag = if best_score <= alpha_orig {
             TT_FLAG_UPPER
         } else if best_score >= beta {
@@ -8129,7 +8003,7 @@ let singular_beta = tt_score_local - depth;
 
         // Remember this thread's own root result (the move a T=1 search would
         // find in its root TT entry) for root ordering on the next search.
-        if ply == 0 && best_move != NO_MOVE && info.excluded_move[0] == NO_MOVE {
+        if ply == 0 && best_move != NO_MOVE && info.ply_state[0].excluded_move == NO_MOVE {
             info.root_prev_best = best_move;
         }
 
@@ -8140,7 +8014,7 @@ let singular_beta = tt_score_local - depth;
             // A fail-low under a PV-class parent: no move beat alpha here, so
             // the opponent's last move was good and this node belongs to the PV
             // region on revisit. Inherit the parent's tt_pv into the store.
-            let tt_pv = tt_pv || (best_score <= alpha_orig && ply_u > 0 && info.tt_pv_stack[ply_u - 1]);
+            let tt_pv = tt_pv || (best_score <= alpha_orig && ply_u > 0 && info.ply_state[ply_u - 1].tt_pv);
             info.tt.store(board.hash, depth, store_score, flag, best_move, raw_eval, tt_pv);
         }
     }
@@ -8158,7 +8032,7 @@ let singular_beta = tt_score_local - depth;
     // best_move below alpha too, so the equivalent condition here is the
     // fail-low bound itself, NOT best_move == NO_MOVE (which never holds).
     if best_score <= alpha_orig
-        && info.excluded_move[ply_u] == NO_MOVE
+        && info.ply_state[ply_u].excluded_move == NO_MOVE
         && !info.stop.load(Ordering::Relaxed)
         && ply_u >= 2
     {
@@ -8169,12 +8043,12 @@ let singular_beta = tt_score_local - depth;
             if opp_undo.mv != NO_MOVE && opp_undo.captured == NO_PIECE_TYPE
                 && our_undo.mv != NO_MOVE
             {
-                let opp_gp = info.moved_piece_stack[ply_u - 1] as usize;
-                let our_gp = info.moved_piece_stack[ply_u - 2] as usize;
-                let opp_to = info.moved_to_stack[ply_u - 1] as usize;
-                let our_to = info.moved_to_stack[ply_u - 2] as usize;
-                if opp_gp > 0 && opp_gp < crate::movepicker::CONT_PLANES
-                    && our_gp > 0 && our_gp < crate::movepicker::CONT_PLANES
+                let opp_gp = info.ply_state[ply_u - 1].moved_piece as usize;
+                let our_gp = info.ply_state[ply_u - 2].moved_piece as usize;
+                let opp_to = info.ply_state[ply_u - 1].moved_to as usize;
+                let our_to = info.ply_state[ply_u - 2].moved_to as usize;
+                if opp_gp < crate::movepicker::CONT_PLANES
+                    && our_gp < crate::movepicker::CONT_PLANES
                     && opp_to < 64 && our_to < 64
                 {
                     let bonus = history_bonus(depth) * tp(&FAIL_LOW_PREV_BONUS_PCT) / 100;
@@ -8210,7 +8084,7 @@ let singular_beta = tt_score_local - depth;
         && best_score < static_eval;                   // corrected eval was over-optimistic
     if !in_check
         && !best_move_noisy
-        && info.excluded_move[ply_u] == NO_MOVE
+        && info.ply_state[ply_u].excluded_move == NO_MOVE
         && (corrhist_lower_ok || corrhist_upper_ok)
         // is_decisive covers the mate OR TB range
         && !is_decisive(best_score)
@@ -8237,7 +8111,7 @@ let singular_beta = tt_score_local - depth;
     // call.
     if best_score >= beta && beta - alpha_orig == 1 && depth >= tp10(&FH_BLEND_DEPTH_10X)
         && !is_decisive(best_score)
-        && info.excluded_move[ply_u] == NO_MOVE
+        && info.ply_state[ply_u].excluded_move == NO_MOVE
         && FEAT_FH_BLEND.load(Ordering::Relaxed)
     {
         // Divisor floor: SPSA can perturb FH_BLEND_OFFSET to 0 AND
@@ -8440,134 +8314,12 @@ fn quiescence_with_depth(
     let qs_checkers = checkers_for_node(info, board, ply as usize);
     let qs_in_check = qs_checkers != 0;
 
-    // When in check, generate all evasion moves using main MovePicker
-    // Full history scoring for quiet evasions
+    // When in check, dispatch to an out-of-line evasion loop so normal QS
+    // frames do not reserve the evasion MovePicker on the stack.
     if qs_in_check {
-        let qs_pinned = board.pinned();
-        let qs_prev_move = if !board.undo_stack.is_empty() {
-            board.undo_stack[board.undo_stack.len() - 1].mv
-        } else {
-            NO_MOVE
-        };
-        let qs_ph_idx = if !info.pawn_hist.is_empty() {
-            (board.pawn_hash as usize) % info.pawn_hist.len()
-        } else {
-            0
-        };
-        let qs_pawn_hist_ref = if !info.pawn_hist.is_empty() {
-            Some(&info.pawn_hist[qs_ph_idx] as &[[i16; 64]; 13])
-        } else {
-            None
-        };
-        // Evasion history reads use enemy_attacks, symmetric with the
-        // beta-cutoff writes. Computed here because QS doesn't otherwise need
-        // the bitboard.
-        let qs_enemy_attacks = board.attacks_by_color(
-            crate::types::flip_color(board.side_to_move)
+        return quiescence_evasions(
+            board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers, qs_pv_node, qs_pv_ply,
         );
-        // Clamp ply to the moved_piece_stack / moved_to_stack bounds.
-        // Qsearch can recurse past MAX_PLY via tactical extensions and evasion
-        // chains; without this clamp MovePicker::new_evasion indexes
-        // `moved_piece_stack[ply - off]` with ply > MAX_PLY and panics — which
-        // has thrown a won game in live play.
-        let qs_safe_ply = (ply as usize).min(MAX_PLY - 1);
-        let mut evasion_picker = MovePicker::new_evasion(
-            tt_move, qs_safe_ply, qs_checkers, qs_pinned, &info.history, &info.cont, qs_prev_move, qs_pawn_hist_ref,
-            qs_enemy_attacks,
-            &info.moved_piece_stack, &info.moved_to_stack,
-        );
-        let mut best_score = -INFINITY;
-        let mut best_move = NO_MOVE;
-        let mut move_count = 0i32;
-
-        loop {
-            let mv = evasion_picker.next(board);
-            if mv == NO_MOVE { break; }
-
-            // Skip quiet evasions once we have a non-losing score:
-            // SF searches quiet evasions only while still losing
-            // (it skips non-captures inside its !is_loss guard);
-            // Obsidian breaks after one quiet. Capture evasions always searched. The gate is
-            // only satisfiable after at least one legal move scored, so
-            // checkmate detection (move_count == 0) is unaffected.
-            let ev_is_cap = board.is_capture(mv);
-            if !ev_is_cap && !is_promotion(mv) && !is_loss(best_score) {
-                continue;
-            }
-
-            let qs_moved_pt = board.piece_type_at(move_from(mv));
-            let qs_captured_pt = board.captured_piece_type(mv);
-            let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
-                build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
-            } else { DirtyPiece::recompute() };
-
-            // Record on search stack so deeper QS evasion's MovePicker::new_evasion
-            // reads correct ply-1/ply-2 continuation-history context. Without
-            // this, QS evasion chains read stale moved_piece_stack from the
-            // ply at which main search entered QS.
-            if qs_safe_ply <= MAX_PLY {
-                let qs_mp = board.piece_at(move_from(mv));
-                if qs_mp != NO_PIECE {
-                    info.moved_piece_stack[qs_safe_ply] = go_piece(qs_mp) as u8;
-                    info.moved_to_stack[qs_safe_ply] = move_to(mv);
-                }
-            }
-
-            if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
-        if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
-            if !board.make_move(mv) {
-                if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
-                continue;
-            }
-                    if info.threat_stack.active {
-                        info.threat_stack.absorb_deltas(board);
-                    }
-            info.tt.prefetch(board.hash);
-            move_count += 1;
-
-            let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
-            board.unmake_move();
-            if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
-
-            if info.stop.load(Ordering::Relaxed) {
-                return 0;
-            }
-
-            if score > best_score {
-                best_score = score;
-                best_move = mv;
-            }
-            if score > alpha {
-                alpha = score;
-                qs_update_pv(info, qs_pv_node, qs_pv_ply, mv);
-                if score >= beta {
-                    break;
-                }
-            }
-        }
-
-        // Checkmate detection
-        if move_count == 0 {
-            return -MATE_SCORE + ply;
-        }
-
-        // Store in TT (skip if stopped — partial QS results corrupt TT).
-        // Never EXACT: a QS score is an approximation (children are
-        // captures-only subtrees), and EXACT entries satisfy unconditional
-        // EXACT cutoffs and the stand-pat refinement at full confidence.
-        // SF/Obsidian all store only LOWER/UPPER in QS.
-        let store_score = score_to_tt(best_score, ply);
-        let flag = if best_score >= beta {
-            TT_FLAG_LOWER
-        } else {
-            TT_FLAG_UPPER
-        };
-        if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-            info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
-        }
-        return best_score;
     }
 
     // Stand pat - evaluate the current position (only when not in check)
@@ -8680,100 +8432,91 @@ fn quiescence_with_depth(
         return best_score;
     }
 
-    let qs_pinned = board.pinned();
+    quiescence_captures(
+        board, info, alpha, beta, ply, qs_depth, tt_move, qs_checkers,
+        raw_stand_pat, stand_pat, best_score, qs_pv_node, qs_pv_ply,
+    )
+}
 
-    // Use main MovePicker in quiescence mode.
-    // This partitions captures into good (SEE>=0) and bad, and uses staged ordering.
-    let mut picker = MovePicker::new_quiescence(tt_move, &info.history, &info.cont, qs_checkers, qs_pinned);
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn quiescence_evasions(
+    board: &mut Board,
+    info: &mut SearchInfo,
+    mut alpha: i32,
+    beta: i32,
+    ply: i32,
+    qs_depth: i32,
+    tt_move: Move,
+    qs_checkers: Bitboard,
+    qs_pv_node: bool,
+    qs_pv_ply: usize,
+) -> i32 {
+    let qs_pinned = board.pinned();
+    let qs_prev_move = if !board.undo_stack.is_empty() {
+        board.undo_stack[board.undo_stack.len() - 1].mv
+    } else {
+        NO_MOVE
+    };
+    let qs_ph_idx = if !info.pawn_hist.is_empty() {
+        (board.pawn_hash as usize) % info.pawn_hist.len()
+    } else {
+        0
+    };
+    let qs_pawn_hist_ref = if !info.pawn_hist.is_empty() {
+        Some(&info.pawn_hist[qs_ph_idx] as &[[i16; 64]; crate::movepicker::CONT_PLANES])
+    } else {
+        None
+    };
+    let qs_enemy_attacks = board.attacks_by_color(
+        crate::types::flip_color(board.side_to_move)
+    );
+    let qs_safe_ply = (ply as usize).min(MAX_PLY - 1);
+    let mut evasion_picker = MovePicker::new_evasion(
+        tt_move, qs_safe_ply, qs_checkers, qs_pinned, &info.history, &info.cont, qs_prev_move, qs_pawn_hist_ref,
+        qs_enemy_attacks,
+        &info.ply_state,
+    );
+    let mut best_score = -INFINITY;
     let mut best_move = NO_MOVE;
-    let mut qs_move_count = 0i32;
-    let qs_max_caps = tp(&QS_MAX_CAPTURES);
+    let mut move_count = 0i32;
 
     loop {
-        let mv = picker.next(board);
+        let mv = evasion_picker.next(board);
         if mv == NO_MOVE { break; }
 
-        // Legality: every other move loop (negamax, QS evasions, probcut)
-        // filters illegal moves; this one didn't. A capture by an absolutely
-        // pinned piece passes make_move (which only rejects king captures),
-        // and the child's refutation — capturing the king — is then blocked
-        // by that same guard, so the illegal capture scores as winning.
-        // SEE can't catch it (it deliberately ignores pins).
-        if !board.is_legal(mv, qs_pinned, qs_checkers) {
+        let ev_is_cap = board.is_capture(mv);
+        if !ev_is_cap && !is_promotion(mv) && !is_loss(best_score) {
             continue;
         }
 
-        // Move-count budget: count only SEARCHED moves. Incrementing before
-        // delta/SEE pruning lets pruned moves consume budget, and SPSA then
-        // pushes the cap so high the feature is effectively off. Consensus
-        // gates: only while best_score isn't a loss (SF's
-        // is_loss(futilityBase) / Obsidian's TB_LOSS gate), promotions exempt
-        // (SF). `continue`, not `break`, so later promotions still get
-        // through — also the SF form.
-        if qs_move_count >= qs_max_caps
-            && !is_loss(best_score)
-            && !is_promotion(mv)
-        {
-            continue;
-        }
-
-        // Delta pruning: skip captures that can't possibly raise alpha
-        if !is_promotion(mv) {
-            let cap_to = move_to(mv);
-            let cap_pt = if move_flags(mv) == FLAG_EN_PASSANT {
-                PAWN
-            } else {
-                board.piece_type_at(cap_to)
-            };
-            if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
-                let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
-                if delta_val <= alpha {
-                    // Fail-soft: delta_val is an upper bound on what this
-                    // capture could achieve; raise best_score to it so the returned
-                    // UPPER bound reflects it (all 5 value-prune references do this).
-                    // delta_val <= alpha, so best_score stays <= alpha — no cutoff.
-                    best_score = best_score.max(delta_val);
-                    continue;
-                }
-            }
-        }
-
-        // Skip bad captures (SEE below threshold)
-        // Negative threshold allows slightly losing captures (e.g. BxN);
-        // the value is a Coda tunable on our pawn=100 SEE scale.
-        if !see_ge(board, mv, tp(&QS_SEE_THRESHOLD)) {
-            continue;
-        }
-
-        // Build lazy NNUE update
         let qs_moved_pt = board.piece_type_at(move_from(mv));
         let qs_captured_pt = board.captured_piece_type(mv);
         let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
             build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
         } else { DirtyPiece::recompute() };
 
-        // Record on search stack — same reason as the evasion path above.
-        {
-            let qs_idx = (ply as usize).min(MAX_PLY - 1);
+        if qs_safe_ply <= MAX_PLY {
             let qs_mp = board.piece_at(move_from(mv));
             if qs_mp != NO_PIECE {
-                info.moved_piece_stack[qs_idx] = go_piece(qs_mp) as u8;
-                info.moved_to_stack[qs_idx] = move_to(mv);
+                info.ply_state[qs_safe_ply].moved_piece = go_piece(qs_mp) as u8;
+                info.ply_state[qs_safe_ply].moved_to = move_to(mv);
             }
         }
 
+        info.tt.prefetch(board.key_after(mv));
         if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
         if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
         if !board.make_move(mv) {
             if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
-        if info.threat_stack.active { info.threat_stack.pop(); }
+            if info.threat_stack.active { info.threat_stack.pop(); }
             continue;
         }
-        qs_move_count += 1;
         if info.threat_stack.active {
             info.threat_stack.absorb_deltas(board);
         }
-        info.tt.prefetch(board.hash);
+        move_count += 1;
+
         let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
         board.unmake_move();
         if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
@@ -8796,8 +8539,10 @@ fn quiescence_with_depth(
         }
     }
 
-    // Store in TT (skip if stopped — partial QS results corrupt TT).
-    // Never EXACT — see the note at the evasion-path store above.
+    if move_count == 0 {
+        return -MATE_SCORE + ply;
+    }
+
     let store_score = score_to_tt(best_score, ply);
     let flag = if best_score >= beta {
         TT_FLAG_LOWER
@@ -8805,13 +8550,128 @@ fn quiescence_with_depth(
         TT_FLAG_UPPER
     };
     if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
-        // Store the halfmove-INDEPENDENT value so later probes at a
-        // different halfmove get a correct scale — see the doc comment
-        // in `SearchInfo::eval`.
+        info.tt.store(board.hash, -1, store_score, flag, best_move, -INFINITY, false);
+    }
+    best_score
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn quiescence_captures(
+    board: &mut Board,
+    info: &mut SearchInfo,
+    mut alpha: i32,
+    beta: i32,
+    ply: i32,
+    qs_depth: i32,
+    tt_move: Move,
+    qs_checkers: Bitboard,
+    raw_stand_pat: i32,
+    stand_pat: i32,
+    mut best_score: i32,
+    qs_pv_node: bool,
+    qs_pv_ply: usize,
+) -> i32 {
+    let qs_pinned = board.pinned();
+    let mut picker = crate::movepicker::QsCapturePicker::new(tt_move, &info.history, qs_checkers, qs_pinned);
+    let mut best_move = NO_MOVE;
+    let mut qs_move_count = 0i32;
+    let qs_max_caps = tp(&QS_MAX_CAPTURES);
+
+    loop {
+        let mv = picker.next(board);
+        if mv == NO_MOVE { break; }
+
+        if !board.is_legal(mv, qs_pinned, qs_checkers) {
+            continue;
+        }
+
+        if qs_move_count >= qs_max_caps
+            && !is_loss(best_score)
+            && !is_promotion(mv)
+        {
+            continue;
+        }
+
+        if !is_promotion(mv) {
+            let cap_to = move_to(mv);
+            let cap_pt = if move_flags(mv) == FLAG_EN_PASSANT {
+                PAWN
+            } else {
+                board.piece_type_at(cap_to)
+            };
+            if cap_pt != NO_PIECE_TYPE && (cap_pt as usize) < 6 {
+                let delta_val = stand_pat + see_value(cap_pt) * tp(&SEE_MATERIAL_SCALE) / 100 + tp(&QS_DELTA_MARGIN);
+                if delta_val <= alpha {
+                    best_score = best_score.max(delta_val);
+                    continue;
+                }
+            }
+        }
+
+        if !see_ge(board, mv, tp(&QS_SEE_THRESHOLD)) {
+            continue;
+        }
+
+        let qs_moved_pt = board.piece_type_at(move_from(mv));
+        let qs_captured_pt = board.captured_piece_type(mv);
+        let qs_dirty = if let Some(net) = info.nnue_net.as_deref() {
+            build_dirty_piece(mv, board.side_to_move, qs_moved_pt, qs_captured_pt, &board.castle_rooks, net)
+        } else { DirtyPiece::recompute() };
+
+        {
+            let qs_idx = (ply as usize).min(MAX_PLY - 1);
+            let qs_mp = board.piece_at(move_from(mv));
+            if qs_mp != NO_PIECE {
+                info.ply_state[qs_idx].moved_piece = go_piece(qs_mp) as u8;
+                info.ply_state[qs_idx].moved_to = move_to(mv);
+            }
+        }
+
+        info.tt.prefetch(board.key_after(mv));
+        if let Some(acc) = &mut info.nnue_acc { acc.push(qs_dirty); }
+        if info.threat_stack.active { info.threat_stack.push(crate::types::NO_MOVE, crate::types::NO_PIECE_TYPE); }
+        if !board.make_move(mv) {
+            if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
+            if info.threat_stack.active { info.threat_stack.pop(); }
+            continue;
+        }
+        qs_move_count += 1;
+        if info.threat_stack.active {
+            info.threat_stack.absorb_deltas(board);
+        }
+        let score = -quiescence_with_depth(board, info, -beta, -alpha, ply + 1, qs_depth + 1);
+        board.unmake_move();
+        if let Some(acc) = &mut info.nnue_acc { acc.pop(); }
+        if info.threat_stack.active { info.threat_stack.pop(); }
+
+        if info.stop.load(Ordering::Relaxed) {
+            return 0;
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_move = mv;
+        }
+        if score > alpha {
+            alpha = score;
+            qs_update_pv(info, qs_pv_node, qs_pv_ply, mv);
+            if score >= beta {
+                break;
+            }
+        }
+    }
+
+    let store_score = score_to_tt(best_score, ply);
+    let flag = if best_score >= beta {
+        TT_FLAG_LOWER
+    } else {
+        TT_FLAG_UPPER
+    };
+    if FEAT_TT_STORE.load(Ordering::Relaxed) && !info.stop.load(Ordering::Relaxed) {
         info.tt.store(board.hash, -1, store_score, flag, best_move, raw_stand_pat, false);
     }
 
-    // QS beta blending, regardless of node type (see the stand-pat exit).
     if best_score >= beta && !is_decisive(best_score) {
         return (best_score + beta) / 2;
     }
@@ -9806,11 +9666,11 @@ mod tests {
 
         search(&mut board, &mut info, &limits);
 
-        for (i, &mv) in info.excluded_move.iter().enumerate() {
+        for (i, st) in info.ply_state.iter().enumerate() {
             assert_eq!(
-                mv, NO_MOVE,
+                st.excluded_move, NO_MOVE,
                 "excluded_move[{}] = {} after search — SE verification leaked",
-                i, crate::types::move_to_uci(mv)
+                i, crate::types::move_to_uci(st.excluded_move)
             );
         }
     }
